@@ -32,11 +32,20 @@ FISTS_CONFIRM_TIME = 0.12    # hold together this long before mic opens
 FISTS_RELEASE_GRACE = 0.25   # brief tracking flicker won't cut you off
 SUPPRESS_AFTER_RELEASE = 0.4 # cursor/click pause after separating
 
-# Cursor tuning: a smaller active box in the camera frame maps to the whole
-# screen, so your finger travels less to reach the edges/corners.
-# Lower margins = faster/further cursor. Raise them if it feels too jumpy.
-CURSOR_MARGIN_X = 0.12     # ignore outer 12% left/right of frame
-CURSOR_MARGIN_Y = 0.10     # ignore outer 10% top/bottom of frame
+# Cursor tuning: PROPORTIONAL mapping - where your index fingertip is in
+# the camera frame is where the cursor is on screen (finger centre-frame =
+# cursor centre-screen, finger left = cursor left, etc.). Only a small
+# margin is trimmed so the corners/edges are reachable without your hand
+# leaving the frame. Lower margins = more 1:1. Raise them only if you
+# cannot reach a corner.
+CURSOR_MARGIN_X = 0.06     # trim outer 6% left/right of frame
+CURSOR_MARGIN_Y = 0.05     # trim outer 5% top/bottom of frame
+# One Euro smoothing (see OneEuroFilter): heavy smoothing when your finger
+# is nearly still (kills jitter), almost none when it moves fast (no lag).
+CURSOR_MIN_CUTOFF = 1.2    # Hz at rest; lower = steadier, laggier
+CURSOR_BETA = 3.0          # speed response; higher = less lag when moving
+CURSOR_D_CUTOFF = 1.0      # Hz for the speed estimate itself
+CURSOR_REENTRY_GAP = 0.30  # hand gone this long -> snap to finger, no drag
 
 # Click tuning (right / non-index hand): close into a fist = mouse down,
 # open back up = mouse release. Detection is scale-free (finger curl ratios,
@@ -164,6 +173,56 @@ def sector_index(x, y, cx, cy, n=len(WHEEL_SECTORS)):
         return None
     ang = (math.degrees(math.atan2(y-cy, x-cx)) + 90) % 360
     return int(ang // (360.0/n)) % n
+
+class OneEuroFilter:
+    """One Euro filter (Casiez et al.) for one normalized coordinate.
+
+    Adaptive low-pass: cutoff rises with fingertip speed, so a still
+    finger is smoothed hard (no jitter) and a fast move is followed
+    almost raw (no lag / no rubber-banding).
+    """
+    def __init__(self, min_cutoff=CURSOR_MIN_CUTOFF, beta=CURSOR_BETA,
+                 d_cutoff=CURSOR_D_CUTOFF):
+        self.min_cutoff=min_cutoff; self.beta=beta; self.d_cutoff=d_cutoff
+        self.reset()
+    def reset(self, value=None, now=None):
+        self.x=value; self.dx=0.0; self.t=now
+        return value
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau=1.0/(2*math.pi*cutoff)
+        return 1.0/(1.0+tau/dt)
+    def update(self, value, now):
+        if self.x is None or self.t is None or now<=self.t:
+            return self.reset(value, now)
+        dt=now-self.t; self.t=now
+        raw_dx=(value-self.x)/dt
+        a_d=self._alpha(self.d_cutoff, dt)
+        self.dx += a_d*(raw_dx-self.dx)
+        cutoff=self.min_cutoff + self.beta*abs(self.dx)
+        a=self._alpha(cutoff, dt)
+        self.x += a*(value-self.x)
+        return self.x
+
+class CursorSmoother:
+    """Proportional fingertip -> screen position, One Euro smoothed (x,y
+    filtered in normalized 0..1 space, then scaled to pixels)."""
+    def __init__(self):
+        self.fx=OneEuroFilter(); self.fy=OneEuroFilter()
+        self.last_seen=None; self.pos=None
+    def reset(self):
+        self.fx.reset(); self.fy.reset(); self.last_seen=None; self.pos=None
+    def update(self, nx, ny, now, width, height):
+        # Hand re-entry after a gap: snap straight to the finger's
+        # proportional position instead of dragging across the screen.
+        if self.last_seen is None or now-self.last_seen>CURSOR_REENTRY_GAP:
+            self.fx.reset(nx, now); self.fy.reset(ny, now)
+            self.pos=(nx*width, ny*height)
+        else:
+            self.pos=(self.fx.update(nx, now)*width,
+                      self.fy.update(ny, now)*height)
+        self.last_seen=now
+        return self.pos
 
 class ScrollAccumulator:
     def __init__(self): self.last_y=None; self.acc=0.0
@@ -349,6 +408,68 @@ def start_hello_unlock():
     hello_started=True
     threading.Thread(target=_hello_thread,daemon=True).start()
 
+
+# --------------------------------------------------------------------------
+# Systems grid (top-right): futuristic tiles, GREEN flash = active,
+# BLUE = resting. Replaces all status writing - labels inside tiles only.
+# --------------------------------------------------------------------------
+SYS_GREEN=(70,255,110); SYS_BLUE=(255,180,60)  # BGR
+def system_states(enabled, cursor_live, click_down, mic_active,
+                  keyboard_open, scroll_enabled, scroll_active,
+                  unlocked, wheel_open):
+    """Ordered [(label, active, sublabel)] for the systems grid.
+    Pure logic (no drawing) so state mapping is mock-testable."""
+    return [
+        ('CURSOR',   bool(cursor_live),            'LIVE' if cursor_live else 'IDLE'),
+        ('CLICK',    bool(click_down),             'DOWN' if click_down else 'READY'),
+        ('MIC',      bool(mic_active),             'ON' if mic_active else 'OFF'),
+        ('KEYBOARD', bool(keyboard_open),          'OPEN' if keyboard_open else 'SHUT'),
+        ('ON/OFF',   bool(enabled),                'ON' if enabled else 'OFF'),
+        ('SCROLL',   bool(scroll_active),          'ON' if scroll_enabled else 'OFF'),
+        ('HELLO',    bool(unlocked),               'OPEN' if unlocked else 'LOCKED'),
+        ('WHEEL',    bool(wheel_open),             'OPEN' if wheel_open else 'SHUT'),
+    ]
+
+def tile_colors(active, now, index=0):
+    """(fill, border, text) BGR. Active tiles flash green (pulsing glow,
+    phase offset per tile so the grid ripples); resting tiles steady blue."""
+    if active:
+        pulse=0.5+0.5*math.sin(now*7.0-index*0.9)   # 0..1 flash
+        fill=(int(18+30*pulse), int(70+110*pulse), int(25+45*pulse))
+        border=(int(60+40*pulse), 255, int(90+60*pulse))
+        return fill, border, (210,255,220)
+    return (62,38,14), (200,140,45), (255,205,140)
+
+def draw_systems_grid(frame, states, now):
+    """Top-right 2x4 systems grid. No text outside the tiles."""
+    fh,fw=frame.shape[:2]
+    cols,rows=2,4; tw,th,gap,pad=150,56,8,10
+    pw=cols*tw+(cols+1)*gap; ph=rows*th+(rows+1)*gap
+    x1,y1=fw-pad-pw,pad; x2,y2=x1+pw,y1+ph
+    overlay=frame.copy()
+    cv2.rectangle(overlay,(x1,y1),(x2,y2),(24,14,6),-1)
+    cv2.addWeighted(overlay,0.72,frame,0.28,0,frame)
+    # corner brackets + faint inner frame
+    for cx,cy,dx,dy in [(x1,y1,1,1),(x2,y1,-1,1),(x1,y2,1,-1),(x2,y2,-1,-1)]:
+        cv2.line(frame,(cx,cy),(cx+dx*26,cy),SYS_BLUE,2,cv2.LINE_AA)
+        cv2.line(frame,(cx,cy),(cx,cy+dy*26),SYS_BLUE,2,cv2.LINE_AA)
+    cv2.rectangle(frame,(x1+3,y1+3),(x2-3,y2-3),(110,75,30),1)
+    for i,(label,active,sub) in enumerate(states):
+        tx=x1+gap+(i%cols)*(tw+gap); ty=y1+gap+(i//cols)*(th+gap)
+        fill,border,text=tile_colors(active,now,i)
+        if active:  # outer glow rings, brighter at flash peak
+            cv2.rectangle(frame,(tx-3,ty-3),(tx+tw+3,ty+th+3),
+                          tuple(int(c*0.45) for c in border),2)
+        cv2.rectangle(frame,(tx,ty),(tx+tw,ty+th),fill,-1)
+        cv2.rectangle(frame,(tx,ty),(tx+tw,ty+th),border,3 if active else 1)
+        # corner ticks
+        for cx,cy,dx,dy in [(tx,ty,1,1),(tx+tw,ty,-1,1),(tx,ty+th,1,-1),(tx+tw,ty+th,-1,-1)]:
+            cv2.line(frame,(cx,cy),(cx+dx*12,cy),border,2)
+            cv2.line(frame,(cx,cy),(cx,cy+dy*12),border,2)
+        cv2.circle(frame,(tx+tw-16,ty+16),6,border,-1,cv2.LINE_AA)  # status dot
+        _hud_text(frame,label,(tx+12,ty+26),0.58,text,2)
+        _hud_text(frame,sub,(tx+12,ty+47),0.45,border,1)
+
 def draw_boot(frame, progress):
     h,w=frame.shape[:2]
     overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(10,5,0),-1)
@@ -381,7 +502,9 @@ def draw_wheel(frame, hover):
         if label=='ON/OFF': shown='ON' if enabled else 'OFF'
         if label=='SCROLL': shown='SCROLL ON' if scroll_enabled else 'SCROLL OFF'
         _hud_text(frame,shown,(tx-55,ty),0.55,color,2)
-    _hud_text(frame,'HUD',(cx-30,cy),0.9,HUD_GOLD,2)
+    _hud_text(frame,'HUD',(cx-30,cy-10),0.9,HUD_GOLD,2)
+    _hud_text(frame,'point + fist/pinch = select',(cx-150,cy+25),0.55,HUD_CYAN,1)
+    _hud_text(frame,'peace again / Esc = close',(cx-125,cy+50),0.55,HUD_CYAN,1)
 
 def draw_keyboard(frame, hover):
     h,w=frame.shape[:2]
@@ -762,7 +885,8 @@ click = ClickController()
 click_hand_fist = False   # hysteresis state for the click hand
 click_hand_seen_at = 0.0
 click_hand_visible = False
-sx = sy = None   # smoothed cursor position (floats, no truncation lag)
+cursor_smoother = CursorSmoother()  # proportional + One Euro smoothed
+last_cursor_px = None
 
 fists_together_since = None  # when both fists first came together
 fists_apart_since = None     # when they first separated (release grace)
@@ -770,7 +894,8 @@ mic_gesture_active = False   # True while fists-together is holding mic open
 suppress_until = 0.0
 unlock_tracker = UnlockTracker(); unlock_progress = 0.0
 scroll_acc = ScrollAccumulator(); pinch_active = False; pinch_tap_edge = False
-peace_since = None; wheel_cooldown_until = 0.0; prev_click_fist = False
+peace_since = None; peace_armed = True  # must release peace before it can re-toggle
+prev_click_fist = False
 tap_cooldown_until = 0.0
 
 
@@ -782,11 +907,12 @@ def palm_centre(lm):
     return lm[9].x, lm[9].y  # middle-finger base: stable palm centre
 
 
-def cursor_target(lm):
-    """Map index fingertip from the active box to full screen, clamped."""
+def fingertip_norm(lm):
+    """Index fingertip -> normalized screen position, proportional to
+    where it is in the camera frame (small margin trim, clamped)."""
     x = (lm[8].x - CURSOR_MARGIN_X) / (1 - 2 * CURSOR_MARGIN_X)
     y = (lm[8].y - CURSOR_MARGIN_Y) / (1 - 2 * CURSOR_MARGIN_Y)
-    return min(max(x, 0.0), 1.0) * W, min(max(y, 0.0), 1.0) * H
+    return min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
 
 
 while True:
@@ -827,6 +953,9 @@ while True:
             inside = math.hypot(cursor_lm[8].x-0.5, cursor_lm[8].y-0.55) < 0.18
         unlock_progress, done = unlock_tracker.update(inside, now)
         draw_boot(frame, unlock_progress)
+        draw_systems_grid(frame, system_states(
+            enabled, cursor_lm is not None, False, False, keyboard_open,
+            scroll_enabled, False, unlocked, wheel_open), now)
         if done:
             unlocked = True; print('UNLOCKED - welcome boss')
         cv2.imshow('Gesture Cursor - q quit', frame)
@@ -838,17 +967,26 @@ while True:
             hello_started = False; start_hello_unlock()
         continue
 
-    # --- v14 HUD wheel toggle: peace sign (right hand) hold / h key ------
-    if click_lm is not None and peace_state(click_lm) and not mic_gesture_active:
+    # --- HUD wheel: peace sign opens it and it STAYS OPEN ----------------
+    # No timeout, no close on gesture release. It closes only when you
+    # select a sector (fist/pinch tap), peace-sign again, press Esc/h,
+    # or pick CLOSE. Peace is edge-triggered: you must release the sign
+    # before it can toggle again, so holding peace can never re-close it.
+    peace_now = (click_lm is not None and peace_state(click_lm)
+                 and not mic_gesture_active)
+    if peace_now and peace_armed:
         if peace_since is None: peace_since = now
-        elif now-peace_since >= 0.6 and now >= wheel_cooldown_until:
-            wheel_open = not wheel_open; wheel_cooldown_until = now+1.0; peace_since=None
-    else:
-        peace_since = None
+        elif now-peace_since >= 0.5:
+            wheel_open = not wheel_open
+            peace_armed = False; peace_since = None
+            print('HUD wheel', 'OPEN - point + fist/pinch to select, '
+                  'peace/Esc to close' if wheel_open else 'closed')
+    elif not peace_now:
+        peace_since = None; peace_armed = True  # released: re-arm toggle
 
     hover_sector = hover_key = None
     if cursor_lm is not None:
-        px, py = cursor_lm[8].x, cursor_lm[8].y
+        px, py = fingertip_norm(cursor_lm)  # same proportional map as cursor
         if wheel_open: hover_sector = sector_index(px, py, 0.5, 0.5)
         if keyboard_open: hover_key = keyboard_key_at(px*fw, py*fh, fw, fh)
     if wheel_open and hover_sector is not None and (fist_tap or pinch_tap_edge):
@@ -856,10 +994,9 @@ while True:
         if choice == 'ON/OFF':
             enabled = not enabled
             if not enabled: end_voice()
-        elif choice == 'KEYBOARD': keyboard_open = not keyboard_open; wheel_open=False
+        elif choice == 'KEYBOARD': keyboard_open = not keyboard_open
         elif choice == 'SCROLL': scroll_enabled = not scroll_enabled
         elif choice == 'MIC':
-            wheel_open=False
             if voice_busy: end_voice()
             else: start_voice()
         elif choice == 'SHOT':
@@ -867,7 +1004,8 @@ while True:
             pyautogui.screenshot(path); print('saved', path)
         elif choice == 'VOLUME':
             for _ in range(5): pyautogui.press('volumeup')
-        elif choice == 'CLOSE': wheel_open=False
+        elif choice == 'CLOSE': pass
+        wheel_open = False  # selecting anything closes the wheel
         print('HUD wheel:', choice)
     elif keyboard_open and hover_key and (fist_tap or pinch_tap_edge):
         if hover_key == 'CLOSE': keyboard_open=False
@@ -889,7 +1027,7 @@ while True:
     # Both fists close/touching = mic ON. Separate/open = mic OFF + execute.
     fists = [hand.landmark for hand in landmarks if is_fist(hand.landmark)]
     together = False
-    if enabled and len(fists) >= 2:
+    if enabled and not wheel_open and not keyboard_open and len(fists) >= 2:
         (x1, y1), (x2, y2) = palm_centre(fists[0]), palm_centre(fists[1])
         dist = math.hypot(x1 - x2, y1 - y2)
         # Hysteresis: tighter threshold to start, wider to end, no flicker.
@@ -921,33 +1059,22 @@ while True:
     click_allowed = (enabled and not together and not mic_gesture_active
                      and now >= suppress_until and not wheel_open and not keyboard_open)
     click_hand_visible = False
-    if enabled and not together and not mic_gesture_active and now >= suppress_until and not wheel_open and not keyboard_open and not (scroll_enabled and pinch_active):
-        for hand, handed in zip(landmarks, handedness):
-            lm = hand.landmark
-            label = handed.classification[0].label  # mirrored image labels
-            if label == 'Right':           # user's left hand: cursor
-                tx, ty = cursor_target(lm)
-                if sx is None:
-                    sx, sy = tx, ty
-                else:
-                    # Adaptive smoothing: big/fast moves follow almost
-                    # instantly, tiny moves stay steady (no jitter).
-                    dist = math.hypot(tx - sx, ty - sy)
-                    if dist > 120:
-                        alpha = 0.95
-                    elif dist > 40:
-                        alpha = 0.80
-                    elif dist > 10:
-                        alpha = 0.60
-                    else:
-                        alpha = 0.40
-                    sx += (tx - sx) * alpha
-                    sy += (ty - sy) * alpha
-                pyautogui.moveTo(int(sx), int(sy), duration=0)
-            if label == 'Left':            # user's right hand: click/hold
-                click_hand_visible = True
-                click_hand_seen_at = now
-                click_hand_fist = fist_state(lm, was_fist=click_hand_fist)
+    if click_lm is not None:
+        click_hand_visible = True; click_hand_seen_at = now
+    cursor_live = (enabled and not together and not mic_gesture_active
+            and now >= suppress_until and not wheel_open and not keyboard_open
+            and not (scroll_enabled and pinch_active)
+            and cursor_lm is not None)
+    if cursor_live:
+        # Proportional: cursor goes where the fingertip is in frame,
+        # One Euro smoothed. Only send a move when it changes by >=1px.
+        nx, ny = fingertip_norm(cursor_lm)
+        sx, sy = cursor_smoother.update(nx, ny, now, W, H)
+        px_i, py_i = int(round(sx)), int(round(sy))
+        if last_cursor_px is None or (abs(px_i-last_cursor_px[0]) >= 1
+                                      or abs(py_i-last_cursor_px[1]) >= 1):
+            pyautogui.moveTo(px_i, py_i, duration=0)
+            last_cursor_px = (px_i, py_i)
     if not click_hand_visible and now - click_hand_seen_at > CLICK_HAND_LOST_GRACE:
         click_allowed = False          # hand gone: release, never stick down
         click_hand_fist = False
@@ -959,32 +1086,21 @@ while True:
         pyautogui.mouseUp()            # right hand opened = release
         print('CLICK up')
 
-    if listening:
-        cv2.putText(frame, 'MIC LISTENING - separate fists to finish',
-                    (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 3)
-    elif voice_busy:
-        cv2.putText(frame, 'MIC OFF - working...',
-                    (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 165, 255), 3)
-    else:
-        cv2.putText(frame, 'Two fists together = mic on',
-                    (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 0), 2)
-    if click.down:
-        cv2.putText(frame, 'CLICK: DOWN (open right hand to release)',
-                    (30, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
-    elif click_hand_visible:
-        state = 'fist' if click_hand_fist else 'open'
-        cv2.putText(frame, 'CLICK: ready - right hand {} (close fist to click)'.format(state),
-                    (30, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 0), 2)
-    else:
-        cv2.putText(frame, 'CLICK: right hand not seen',
-                    (30, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
     if wheel_open: draw_wheel(frame, hover_sector)
     if keyboard_open: draw_keyboard(frame, hover_key)
-    _hud_text(frame, 'HUD: peace/h  Keyboard: k  ON/OFF: o  q quit', (30, fh-20), 0.55, HUD_CYAN, 1)
-    if not enabled: _hud_text(frame, 'CONTROL OFF', (fw-220, 50), 0.9, (0,0,255), 2)
+    draw_systems_grid(frame, system_states(
+        enabled, cursor_live, click.down,
+        listening or voice_busy or mic_gesture_active,
+        keyboard_open, scroll_enabled,
+        scroll_enabled and pinch_active and enabled
+        and not wheel_open and not keyboard_open,
+        unlocked, wheel_open), now)
     cv2.imshow('Gesture Cursor - q quit', frame)
     key = cv2.waitKey(1) & 255
     if key == ord('q'): break
+    if key == 27:  # Esc closes wheel/keyboard, never quits
+        if wheel_open: wheel_open = False
+        elif keyboard_open: keyboard_open = False
     if key == ord('h'): wheel_open = not wheel_open
     if key == ord('k'): keyboard_open = not keyboard_open
     if key == ord('o'):

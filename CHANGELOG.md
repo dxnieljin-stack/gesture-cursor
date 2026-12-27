@@ -1,5 +1,33 @@
 # Changelog
 
+## 14.0.5 — Dec 27, 2026
+- Visual overhaul: all status writing removed (top-left mic/click lines,
+  bottom help line, top-right CONTROL OFF). Replaced with a futuristic
+  systems grid panel top-right: 2x4 tiles CURSOR, CLICK, MIC, KEYBOARD,
+  ON/OFF, SCROLL, HELLO, WHEEL. Tile flashes/glows GREEN when that
+  system is active (cursor live, click down, mic recording/working,
+  keyboard open, control ON, pinch-scrolling, unlocked, wheel open),
+  steady BLUE when resting. Minimal label + state word inside each tile
+  only (ON/OFF tile shows ON/OFF, KEYBOARD/WHEEL OPEN/SHUT, SCROLL
+  shows its ON/OFF setting, HELLO OPEN/LOCKED). Grid also shows on the
+  boot screen. HUD wheel stays open, proportional One Euro cursor and
+  Windows Hello preserved from 14.0.3/14.0.4.
+
+## 14.0.4 — Dec 27, 2026
+- HUD wheel stays open: peace sign (hold ~0.5s) opens it and it no
+  longer auto-closes / re-toggles while peace is held (edge-triggered:
+  release peace before it can toggle again). Closes only on selecting a
+  sector (right fist tap / left pinch tap), peace sign again, Esc, `h`,
+  or CLOSE sector. Wheel shows select/close hints; hover uses the same
+  proportional fingertip map as the cursor. Mic gesture suppressed
+  while wheel/keyboard open so selecting can't trigger voice.
+- Cursor proportional + smoother: index fingertip position in the
+  camera frame maps proportionally to screen position (margins trimmed
+  to 6% X / 5% Y so corners stay reachable), One Euro filter smoothing
+  (min cutoff 1.2 Hz, beta 3.0) - hard smoothing at rest, near-raw when
+  moving fast. Hand re-entry after >0.3s snaps to the finger instead
+  of dragging across the screen; moves under 1px are not sent.
+
 ## 14.0.3 — Dec 27, 2026
 - Real Windows Hello unlock at startup: OS prompt (fingerprint / face /
   PIN as enrolled) via UserConsentVerifier, attached to the app window

@@ -67,11 +67,14 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
 
 ## Controls (v14)
 
-- Left index: cursor. Right fist close: click/hold, open: release.
+- Left index: cursor - proportional to fingertip position in camera
+  frame, One Euro smoothed. Right fist close: click/hold, open: release.
 - Two fists together: mic ON, speak; separate: mic OFF + execute.
 - Pinch left thumb+index + move up/down: scroll.
-- Peace sign (right hand) ~0.6s or `h`: HUD wheel — ON/OFF, KEYBOARD,
-  SCROLL, MIC, SHOT, VOLUME, CLOSE. Point + right fist tap to select.
+- Peace sign (right hand) hold ~0.5s or `h`: HUD wheel opens and STAYS
+  open — ON/OFF, KEYBOARD, SCROLL, MIC, SHOT, VOLUME, CLOSE. Point at a
+  sector + right fist tap (or left pinch tap) to select (closes wheel);
+  peace sign again or Esc closes without selecting.
 - Air keyboard: HUD wheel or `k`. Hover key, tap to type.
 - Startup: Windows Hello prompt (real fingerprint scanner / face / PIN
   as enrolled in Windows) unlocks; or hold left index on the on-screen
@@ -79,7 +82,10 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
   raw fingerprint data - it only reports Verified / not. If Hello is
   unavailable/not enrolled/declined, gesture unlock still works.
   Disable Hello: env `GESTURECURSOR_NO_HELLO=1` or `--no-hello`.
-- Keys: `h` wheel, `k` keyboard, `o` ON/OFF, `f` retry Hello,
+- Systems grid (top-right): tiles CURSOR / CLICK / MIC / KEYBOARD /
+  ON/OFF / SCROLL / HELLO / WHEEL flash green when active, blue when
+  resting; state word inside each tile (e.g. ON/OFF shows ON or OFF).
+- Keys: `h` wheel, `Esc` close wheel/keyboard, `k` keyboard, `o` ON/OFF, `f` retry Hello,
   `u` skip unlock, `q` quit.
 - Full voice command list: see gesture_cursor.py / v14 README notes in code.
 
