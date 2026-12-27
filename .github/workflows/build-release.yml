@@ -1,0 +1,41 @@
+name: Build and release GestureCursor (Windows)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Build exe (PyInstaller one-folder)
+        run: pyinstaller GestureCursor.spec
+      - name: Package release zip + manifest
+        shell: pwsh
+        run: |
+          Copy-Item update_config.json dist/GestureCursor/update_config.json
+          Compress-Archive -Path dist/GestureCursor -DestinationPath gesture-cursor-windows.zip
+          $sha = (Get-FileHash gesture-cursor-windows.zip -Algorithm SHA256).Hash.ToLower()
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          @{ version = $version; sha256 = $sha; asset = "gesture-cursor-windows.zip" } |
+            ConvertTo-Json | Set-Content manifest.json
+          Get-Content manifest.json
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            gesture-cursor-windows.zip
+            manifest.json
+          generate_release_notes: true
