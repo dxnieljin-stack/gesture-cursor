@@ -17,6 +17,8 @@ hidden = []
 # plus pyautogui's own runtime dependencies.
 for pkg in (
     "mediapipe",
+    "mp_solutions_compat",
+    "flatbuffers",
     "cv2",
     "pyautogui",
     "speech_recognition",
@@ -31,11 +33,14 @@ for pkg in (
 
 datas += collect_data_files("mediapipe")
 hidden += collect_submodules("mediapipe")
+hidden += collect_submodules("mp_solutions_compat")
 hidden += [
     # gesture_cursor.py direct imports
     "cv2",
     "pyautogui",
     "mediapipe",
+    "mp_solutions_compat",
+    "flatbuffers",
     "tkinter",
     "speech_recognition",
     "pyaudio",

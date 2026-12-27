@@ -1,5 +1,6 @@
 mediapipe==0.10.35
-mp-solutions-compat
+mp-solutions-compat==0.3.0
+flatbuffers
 opencv-python
 pyautogui
 Pillow

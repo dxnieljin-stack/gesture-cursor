@@ -1,5 +1,9 @@
 import cv2, pyautogui, math, time, tkinter as tk, threading, webbrowser, urllib.parse
 import os, re, subprocess, datetime
+# mediapipe>=0.10.33 removed legacy mp.solutions; mp-solutions-compat restores
+# it via a startup import hook that PyInstaller does NOT run, so activate it
+# explicitly BEFORE importing mediapipe (works frozen and unfrozen).
+import mp_solutions_compat  # noqa: F401
 import mediapipe as mp
 
 pyautogui.FAILSAFE = False
