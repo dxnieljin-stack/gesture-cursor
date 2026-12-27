@@ -2,7 +2,7 @@
 
 Left index cursor, right fist click/hold, two fists together = mic on /
 separate = off + execute, pinch scroll, air keyboard, WELCOME BOSS
-fingerprint gesture-unlock, HUD command wheel (ON/OFF inside).
+Windows Hello fingerprint unlock (+ gesture fallback), HUD command wheel (ON/OFF inside).
 
 **Honest status:** packaged on Linux. The Windows exe is built by GitHub
 Actions (below) and has NOT been launch-tested on a Windows machine yet.
@@ -73,9 +73,14 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
 - Peace sign (right hand) ~0.6s or `h`: HUD wheel — ON/OFF, KEYBOARD,
   SCROLL, MIC, SHOT, VOLUME, CLOSE. Point + right fist tap to select.
 - Air keyboard: HUD wheel or `k`. Hover key, tap to type.
-- Startup: hold left index on fingerprint ~1.5s to unlock (`u` skips).
-  Gesture unlock only, NOT biometric security.
-- Keys: `h` wheel, `k` keyboard, `o` ON/OFF, `u` skip unlock, `q` quit.
+- Startup: Windows Hello prompt (real fingerprint scanner / face / PIN
+  as enrolled in Windows) unlocks; or hold left index on the on-screen
+  print ~1.5s. `f` retries Hello, `u` skips. Windows never gives the app
+  raw fingerprint data - it only reports Verified / not. If Hello is
+  unavailable/not enrolled/declined, gesture unlock still works.
+  Disable Hello: env `GESTURECURSOR_NO_HELLO=1` or `--no-hello`.
+- Keys: `h` wheel, `k` keyboard, `o` ON/OFF, `f` retry Hello,
+  `u` skip unlock, `q` quit.
 - Full voice command list: see gesture_cursor.py / v14 README notes in code.
 
 ## Files

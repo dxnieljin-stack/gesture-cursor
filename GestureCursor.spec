@@ -25,8 +25,15 @@ for pkg in (
     "pyaudio",
     "PIL",
     "numpy",
+    "winrt",
+    "winrt.windows.security.credentials.ui",
 ):
-    pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+    try:
+        pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+    except Exception:
+        if not pkg.startswith("winrt"):
+            raise
+        pkg_datas = pkg_binaries = pkg_hidden = []
     datas += pkg_datas
     binaries += pkg_binaries
     hidden += pkg_hidden
@@ -54,6 +61,13 @@ hidden += [
     "PIL",
     "PIL.Image",
     "numpy",
+    # Windows Hello (lazy import in _hello_thread; runpy hides it too)
+    "winrt",
+    "winrt.windows",
+    "winrt.windows.security",
+    "winrt.windows.security.credentials",
+    "winrt.windows.security.credentials.ui",
+    "winrt.runtime",
 ]
 hidden = sorted(set(hidden))
 

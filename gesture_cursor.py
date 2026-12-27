@@ -1,5 +1,5 @@
 import cv2, pyautogui, math, time, tkinter as tk, threading, webbrowser, urllib.parse
-import os, re, subprocess, datetime
+import os, re, subprocess, datetime, sys
 # mediapipe>=0.10.33 removed legacy mp.solutions; mp-solutions-compat restores
 # it via a startup import hook that PyInstaller does NOT run, so activate it
 # explicitly BEFORE importing mediapipe (works frozen and unfrozen).
@@ -9,7 +9,14 @@ import mediapipe as mp
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0            # no built-in delay between mouse/key actions
 enabled = True
-unlocked = False  # v14 fingerprint gesture-unlock boot screen
+unlocked = False  # v14 boot screen: Windows Hello + gesture fallback
+# Windows Hello fingerprint/PIN unlock (real scanner via Windows Hello;
+# Windows never exposes raw fingerprint data to apps). Disable with
+# env GESTURECURSOR_NO_HELLO=1 or --no-hello. Gesture hold always works.
+HELLO_ENABLED = (os.environ.get('GESTURECURSOR_NO_HELLO') != '1'
+                 and '--no-hello' not in sys.argv)
+hello_status = 'Windows Hello: starting...' if HELLO_ENABLED else 'Windows Hello: off'
+hello_started = False
 wheel_open = False
 keyboard_open = False
 scroll_enabled = True
@@ -201,6 +208,147 @@ def _hud_text(frame,text,pos,scale=0.8,color=HUD_CYAN,thick=2):
     cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,(0,0,0),thick+3,cv2.LINE_AA)
     cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,color,thick,cv2.LINE_AA)
 
+
+# --------------------------------------------------------------------------
+# Windows Hello unlock (UserConsentVerifier)
+# --------------------------------------------------------------------------
+# Windows does NOT give apps raw fingerprint data. The OS shows its own
+# Hello prompt (fingerprint / face / PIN as enrolled) and only tells us
+# Verified or not. Desktop (unpackaged) apps must attach the prompt to a
+# window via IUserConsentVerifierInterop::RequestVerificationForWindowAsync
+# (HWND), so that is the primary path (ctypes/COM); the winrt projection
+# (winrt-Windows.Security.Credentials.UI) is used for the availability
+# check and as a fallback prompt. Any failure/unavailable/declined result
+# leaves the gesture-hold unlock working - Hello can never lock you out.
+_HELLO_RESULT = {0:'Verified',1:'DeviceNotPresent',2:'NotConfiguredForUser',
+                 3:'DisabledByPolicy',4:'DeviceBusy',5:'RetriesExhausted',
+                 6:'Canceled'}
+_HELLO_AVAIL = {0:'Available',1:'DeviceNotPresent',2:'NotConfiguredForUser',
+                3:'DisabledByPolicy'}
+
+def _hello_via_interop(hwnd, message):
+    """RequestVerificationForWindowAsync via ctypes COM. Returns result
+    int (0=Verified) or None if the interop path is unavailable."""
+    import ctypes
+    from ctypes import wintypes
+    class GUID(ctypes.Structure):
+        _fields_=[('Data1',ctypes.c_uint32),('Data2',ctypes.c_uint16),
+                  ('Data3',ctypes.c_uint16),('Data4',ctypes.c_ubyte*8)]
+        def __init__(self, text):
+            parts=text.strip('{}').split('-')
+            super().__init__(int(parts[0],16),int(parts[1],16),int(parts[2],16),
+                             (ctypes.c_ubyte*8)(*bytes.fromhex(parts[3]+parts[4])))
+    combase=ctypes.WinDLL('combase')
+    combase.RoInitialize.argtypes=[ctypes.c_int]; combase.RoInitialize.restype=ctypes.c_long
+    combase.RoUninitialize.restype=None
+    combase.WindowsCreateString.argtypes=[ctypes.c_wchar_p,ctypes.c_int,ctypes.POINTER(ctypes.c_void_p)]
+    combase.WindowsCreateString.restype=ctypes.c_long
+    combase.WindowsDeleteString.argtypes=[ctypes.c_void_p]
+    combase.RoGetActivationFactory.argtypes=[ctypes.c_void_p,ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)]
+    combase.RoGetActivationFactory.restype=ctypes.c_long
+    def slot(ptr, index, restype, argtypes):
+        vtbl=ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        proto=ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+        return proto(vtbl[index])
+    def release(ptr):
+        if ptr:
+            try: slot(ptr,2,ctypes.c_ulong,[])(ptr)
+            except Exception: pass
+    def check(hr, what):
+        if hr < 0: raise OSError(f'{what} failed: HRESULT 0x{hr & 0xffffffff:08x}')
+    hr=combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
+    name=text=factory=operation=info=None
+    try:
+        name=ctypes.c_void_p(); text=ctypes.c_void_p()
+        cls='Windows.Security.Credentials.UI.UserConsentVerifier'
+        check(combase.WindowsCreateString(cls,len(cls),ctypes.byref(name)),'WindowsCreateString(class)')
+        check(combase.WindowsCreateString(message,len(message),ctypes.byref(text)),'WindowsCreateString(message)')
+        factory=ctypes.c_void_p()
+        iid_interop=GUID('39E050C3-4E74-441A-8DC0-B81104DF949C')  # IUserConsentVerifierInterop
+        check(combase.RoGetActivationFactory(name,ctypes.byref(iid_interop),ctypes.byref(factory)),
+              'RoGetActivationFactory(IUserConsentVerifierInterop)')
+        operation=ctypes.c_void_p()
+        iid_op=GUID('FD596FFD-2318-558F-9DBE-D21DF43764A5')  # IAsyncOperation<UserConsentVerificationResult>
+        # IInspectable = slots 0-5, RequestVerificationForWindowAsync = 6
+        request=slot(factory,6,ctypes.c_long,[ctypes.c_void_p,ctypes.c_void_p,
+                                              ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)])
+        check(request(factory,hwnd,text,ctypes.byref(iid_op),ctypes.byref(operation)),
+              'RequestVerificationForWindowAsync')
+        info=ctypes.c_void_p()
+        iid_info=GUID('00000036-0000-0000-C000-000000000046')  # IAsyncInfo
+        qi=slot(operation,0,ctypes.c_long,[ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)])
+        check(qi(operation,ctypes.byref(iid_info),ctypes.byref(info)),'QueryInterface(IAsyncInfo)')
+        get_status=slot(info,7,ctypes.c_long,[ctypes.POINTER(ctypes.c_int)])  # IAsyncInfo.Status
+        deadline=time.time()+120
+        while time.time()<deadline:
+            status=ctypes.c_int(-1)
+            check(get_status(info,ctypes.byref(status)),'IAsyncInfo.Status')
+            if status.value!=0: break  # 0=Started, 1=Completed, 2=Canceled, 3=Error
+            time.sleep(0.1)
+        else:
+            return None
+        if status.value!=1: return 6  # canceled/error -> treat as declined, gesture fallback
+        result=ctypes.c_int(-1)
+        get_results=slot(operation,8,ctypes.c_long,[ctypes.POINTER(ctypes.c_int)])  # IAsyncOperation.GetResults
+        check(get_results(operation,ctypes.byref(result)),'GetResults')
+        return result.value
+    finally:
+        release(info); release(operation); release(factory)
+        if text: combase.WindowsDeleteString(text)
+        if name: combase.WindowsDeleteString(name)
+        if hr>=0: combase.RoUninitialize()
+
+def _hello_thread():
+    """Background: availability check, then Hello prompt. Sets unlocked
+    only on Verified; every other outcome just updates hello_status."""
+    global unlocked, hello_status
+    try:
+        import asyncio
+        from winrt.windows.security.credentials.ui import UserConsentVerifier
+        avail=asyncio.run(UserConsentVerifier.check_availability_async())
+        avail=int(getattr(avail,'value',avail))
+        print('Windows Hello availability:', _HELLO_AVAIL.get(avail,avail))
+        if avail!=0:
+            hello_status='Windows Hello unavailable - gesture unlock'
+            return
+        hello_status='Touch fingerprint sensor (or PIN)...'
+        hwnd=None
+        try:
+            import ctypes
+            hwnd=ctypes.windll.user32.FindWindowW(None,'Gesture Cursor - q quit') or None
+        except Exception:
+            hwnd=None
+        result=None
+        if hwnd:
+            try:
+                result=_hello_via_interop(hwnd,'Unlock GestureCursor')
+            except Exception as e:
+                print('Windows Hello interop failed, trying projection:',e)
+        if result is None:  # fallback: plain WinRT projection prompt
+            res=asyncio.run(UserConsentVerifier.request_verification_async('Unlock GestureCursor'))
+            result=int(getattr(res,'value',res))
+        print('Windows Hello result:', _HELLO_RESULT.get(result,result))
+        if result==0:
+            unlocked=True; hello_status='Windows Hello verified'
+            print('UNLOCKED - welcome boss (Windows Hello)')
+        else:
+            hello_status='Hello not verified - gesture unlock (f = retry)'
+    except Exception as e:
+        print('Windows Hello unavailable:',e)
+        hello_status='Windows Hello unavailable - gesture unlock'
+
+def start_hello_unlock():
+    """Start Hello prompt once (background thread). No-op off Windows,
+    when disabled, or if already running/done."""
+    global hello_started, hello_status
+    if hello_started or unlocked: return
+    if not HELLO_ENABLED:
+        hello_status='Windows Hello: off - gesture unlock'; return
+    if sys.platform!='win32':
+        hello_status='Windows Hello: Windows only - gesture unlock'; return
+    hello_started=True
+    threading.Thread(target=_hello_thread,daemon=True).start()
+
 def draw_boot(frame, progress):
     h,w=frame.shape[:2]
     overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(10,5,0),-1)
@@ -213,8 +361,9 @@ def draw_boot(frame, progress):
     cv2.ellipse(frame,(cx,cy),(125,125),0,-90,-90+int(360*progress),HUD_GOLD,6,cv2.LINE_AA)
     _hud_text(frame,'WELCOME BOSS',(cx-170,int(h*0.16)),1.5,HUD_GOLD,3)
     _hud_text(frame,'SCAN FINGERPRINT TO UNLOCK',(cx-255,int(h*0.24)),0.9,HUD_CYAN,2)
-    _hud_text(frame,'Hold index fingertip on print 1.5s',(cx-210,int(h*0.88)),0.7,HUD_CYAN,2)
-    _hud_text(frame,'Gesture unlock only - not biometric security (u = skip)',(cx-300,int(h*0.94)),0.55,(180,180,180),1)
+    _hud_text(frame,hello_status,(cx-300,int(h*0.82)),0.65,HUD_GOLD,2)
+    _hud_text(frame,'or hold index fingertip on print 1.5s',(cx-255,int(h*0.88)),0.7,HUD_CYAN,2)
+    _hud_text(frame,'Hello verifies via Windows - app never sees fingerprint (u = skip)',(cx-360,int(h*0.94)),0.55,(180,180,180),1)
     for x,y,dx,dy in [(30,30,1,1),(w-30,30,-1,1),(30,h-30,1,-1),(w-30,h-30,-1,-1)]:
         cv2.line(frame,(x,y),(x+dx*60,y),HUD_CYAN,3); cv2.line(frame,(x,y),(x,y+dy*60),HUD_CYAN,3)
 
@@ -681,9 +830,12 @@ while True:
         if done:
             unlocked = True; print('UNLOCKED - welcome boss')
         cv2.imshow('Gesture Cursor - q quit', frame)
+        start_hello_unlock()  # after window exists, so prompt can attach to it
         key = cv2.waitKey(1) & 255
         if key == ord('q'): break
         if key == ord('u'): unlocked = True
+        if key == ord('f') and '...' not in hello_status:  # retry Hello
+            hello_started = False; start_hello_unlock()
         continue
 
     # --- v14 HUD wheel toggle: peace sign (right hand) hold / h key ------

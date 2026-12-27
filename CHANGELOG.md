@@ -1,5 +1,17 @@
 # Changelog
 
+## 14.0.3 — Dec 27, 2026
+- Real Windows Hello unlock at startup: OS prompt (fingerprint / face /
+  PIN as enrolled) via UserConsentVerifier, attached to the app window
+  with IUserConsentVerifierInterop::RequestVerificationForWindowAsync
+  (ctypes/COM), winrt-Windows.Security.Credentials.UI for availability
+  check + fallback prompt. Windows never exposes raw fingerprint data;
+  app only learns Verified / not. Runs in background thread; gesture-hold
+  unlock always remains as fallback (unavailable / not enrolled /
+  declined / error), `f` retries Hello, `u` skips. Disable Hello with
+  env GESTURECURSOR_NO_HELLO=1 or --no-hello. Spec collects winrt;
+  workflow smoke-tests the import (no prompt on CI runner).
+
 ## 14.0.2 — Dec 27, 2026
 - Fix packaged exe crash: AttributeError: module 'mediapipe' has no
   attribute 'solutions'. mediapipe 0.10.35 removed legacy mp.solutions;

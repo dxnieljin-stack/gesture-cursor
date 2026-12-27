@@ -8,3 +8,4 @@ numpy
 SpeechRecognition
 pyaudio
 pyinstaller
+winrt-Windows.Security.Credentials.UI==3.2.0; sys_platform == "win32"
