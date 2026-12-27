@@ -69,7 +69,9 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
 
 - Left index: cursor - proportional to fingertip position in camera
   frame, One Euro smoothed. Right fist close: click/hold, open: release.
-- Two fists together: mic ON, speak; separate: mic OFF + execute.
+- Mic (easy gesture): "call me" phone sign (thumb + pinky out, middle
+  fingers curled) hold 0.5s = mic ON, speak, close that hand into a
+  fist = mic OFF + execute. Two fists together / separate also works.
 - Pinch left thumb+index + move up/down: scroll.
 - Peace sign (right hand) hold ~0.5s or `h`: HUD wheel opens and STAYS
   open — ON/OFF, KEYBOARD, SCROLL, MIC, SHOT, VOLUME, CLOSE. Point at a
@@ -82,11 +84,17 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
   raw fingerprint data - it only reports Verified / not. If Hello is
   unavailable/not enrolled/declined, gesture unlock still works.
   Disable Hello: env `GESTURECURSOR_NO_HELLO=1` or `--no-hello`.
-- Systems grid (top-right): tiles CURSOR / CLICK / MIC / KEYBOARD /
-  ON/OFF / SCROLL / HELLO / WHEEL flash green when active, blue when
-  resting; state word inside each tile (e.g. ON/OFF shows ON or OFF).
-- Keys: `h` wheel, `Esc` close wheel/keyboard, `k` keyboard, `o` ON/OFF, `f` retry Hello,
-  `u` skip unlock, `q` quit.
+- Systems grid (top-right, sky-blue neon): tiles CURSOR / CLICK / MIC /
+  KEYBOARD / ON/OFF / SCROLL / HELLO / WHEEL flash green when active,
+  blue when resting. Tiles are clickable buttons (real mouse, hover
+  glow): CURSOR/CLICK on/off, MIC start/stop, KEYBOARD, ON/OFF, SCROLL,
+  HELLO retry/lock, WHEEL.
+- App opens fully fullscreen (camera fills screen); `F11` toggles
+  windowed. Boot screen is a Windows Hello-style fingerprint graphic
+  ("Touch fingerprint sensor") - visual only, real verification is the
+  OS Hello prompt; Windows never shares your fingerprint with the app.
+- Keys: `F11` fullscreen, `h` wheel, `Esc` close wheel/keyboard,
+  `k` keyboard, `o` ON/OFF, `f` retry Hello, `u` skip unlock, `q` quit.
 - Full voice command list: see gesture_cursor.py / v14 README notes in code.
 
 ## Files

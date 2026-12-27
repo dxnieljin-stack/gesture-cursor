@@ -20,6 +20,11 @@ hello_started = False
 wheel_open = False
 keyboard_open = False
 scroll_enabled = True
+cursor_enabled = True    # CURSOR tile toggle
+click_enabled = True     # CLICK tile toggle
+fullscreen = True        # F11 toggles windowed
+mouse_pos = (-1, -1)     # real mouse position in display coords (hover)
+pending_tile_clicks = [] # (x,y) real mouse clicks queued by OpenCV callback
 listening = False          # True only while the mic stream is actually open/recording
 voice_busy = False         # recording OR transcribing/acting; blocks a second command
 stop_recording = None      # threading.Event for the current recording, else None
@@ -168,6 +173,58 @@ def peace_state(lm):
     r = finger_curl_ratios(lm)
     return len(r) == 4 and r[0] > 1.10 and r[1] > 1.10 and r[2] < 1.00 and r[3] < 1.00
 
+def call_me_state(lm):
+    """'Call me' / phone sign: thumb + pinky extended, index/middle/ring
+    curled. Chosen as the easy mic gesture: it is a shape no resting,
+    pointing, peace, pinch or fist hand makes, so false triggers are
+    rare, and every part is a plain landmark ratio (no face/ear needed,
+    unlike thumb-to-ear). Open palm was rejected: an open resting hand
+    would trigger it constantly."""
+    r = finger_curl_ratios(lm)
+    if len(r) != 4:
+        return False
+    scale = _dist(lm[0], lm[9]) or 1e-6
+    thumb_out = _dist(lm[4], lm[17]) / scale > 1.15
+    return (r[0] < 1.00 and r[1] < 1.00 and r[2] < 1.00
+            and r[3] > 1.10 and thumb_out)
+
+class MicGestureController:
+    """Call-me sign hold = mic ON; fist close = mic OFF + execute.
+    Edge-triggered with re-arm: after ending, the call-me sign must be
+    released before it can start again. Pure state machine (mock-tested)."""
+    def __init__(self, hold=0.5, fist_confirm=0.12, max_record=60.0):
+        self.hold=hold; self.fist_confirm=fist_confirm
+        self.max_record=max_record
+        self.active=False; self.armed=True
+        self._call_since=None; self._fist_since=None; self._started_at=None
+    def update(self, call_now, fist_now, now):
+        if not self.active:
+            if not call_now:
+                self.armed=True; self._call_since=None; return None
+            if not self.armed:
+                return None
+            if self._call_since is None:
+                self._call_since=now; return None
+            if now-self._call_since >= self.hold:
+                self.active=True; self.armed=False
+                self._call_since=None; self._fist_since=None
+                self._started_at=now
+                return 'start'
+            return None
+        # recording: fist close (held briefly) or safety timeout ends it
+        if self._started_at is not None and now-self._started_at >= self.max_record:
+            self.active=False; self._fist_since=None; return 'end'
+        if not fist_now:
+            self._fist_since=None; return None
+        if self._fist_since is None:
+            self._fist_since=now; return None
+        if now-self._fist_since >= self.fist_confirm:
+            self.active=False; self._fist_since=None
+            return 'end'
+        return None
+    def cancel(self):
+        self.active=False; self._call_since=None; self._fist_since=None
+
 def sector_index(x, y, cx, cy, n=len(WHEEL_SECTORS)):
     if math.hypot(x-cx, y-cy) < 0.08:
         return None
@@ -266,6 +323,24 @@ HUD_CYAN=(255,220,0); HUD_GOLD=(0,200,255); HUD_DARK=(20,10,5)
 def _hud_text(frame,text,pos,scale=0.8,color=HUD_CYAN,thick=2):
     cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,(0,0,0),thick+3,cv2.LINE_AA)
     cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,color,thick,cv2.LINE_AA)
+
+NEON_SKY=(255,215,110)       # BGR sky-blue neon
+NEON_SKY_DIM=(150,110,40)
+NEON_CORE=(255,245,225)      # near-white hot core of the neon tube
+def _neon_text(frame,text,pos,scale=0.6,color=NEON_SKY,thick=2):
+    """Sky-blue neon lettering: wide dim halo, mid glow, bright core."""
+    for t,c in ((thick+7,NEON_SKY_DIM),(thick+4,tuple(int(v*0.55) for v in color)),
+                (thick+1,color)):
+        cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,c,t,cv2.LINE_AA)
+    cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,NEON_CORE,
+                max(1,thick-1),cv2.LINE_AA)
+def _neon_rect(frame,x1,y1,x2,y2,color=NEON_SKY,thick=2,glow=3):
+    """Layered neon border: faint outer halos tightening to a bright core."""
+    for i in range(glow,0,-1):
+        c=tuple(int(v*(0.16+0.14*(glow-i))) for v in color)
+        cv2.rectangle(frame,(x1-i*2,y1-i*2),(x2+i*2,y2+i*2),c,thick+2,cv2.LINE_AA)
+    cv2.rectangle(frame,(x1,y1),(x2,y2),color,thick,cv2.LINE_AA)
+    cv2.rectangle(frame,(x1,y1),(x2,y2),NEON_CORE,1,cv2.LINE_AA)
 
 
 # --------------------------------------------------------------------------
@@ -416,12 +491,12 @@ def start_hello_unlock():
 SYS_GREEN=(70,255,110); SYS_BLUE=(255,180,60)  # BGR
 def system_states(enabled, cursor_live, click_down, mic_active,
                   keyboard_open, scroll_enabled, scroll_active,
-                  unlocked, wheel_open):
+                  unlocked, wheel_open, cursor_enabled=True, click_enabled=True):
     """Ordered [(label, active, sublabel)] for the systems grid.
     Pure logic (no drawing) so state mapping is mock-testable."""
     return [
-        ('CURSOR',   bool(cursor_live),            'LIVE' if cursor_live else 'IDLE'),
-        ('CLICK',    bool(click_down),             'DOWN' if click_down else 'READY'),
+        ('CURSOR',   bool(cursor_live),            'LIVE' if cursor_live else ('IDLE' if cursor_enabled else 'OFF')),
+        ('CLICK',    bool(click_down),             'DOWN' if click_down else ('READY' if click_enabled else 'OFF')),
         ('MIC',      bool(mic_active),             'ON' if mic_active else 'OFF'),
         ('KEYBOARD', bool(keyboard_open),          'OPEN' if keyboard_open else 'SHUT'),
         ('ON/OFF',   bool(enabled),                'ON' if enabled else 'OFF'),
@@ -440,53 +515,116 @@ def tile_colors(active, now, index=0):
         return fill, border, (210,255,220)
     return (62,38,14), (200,140,45), (255,205,140)
 
-def draw_systems_grid(frame, states, now):
-    """Top-right 2x4 systems grid. No text outside the tiles."""
-    fh,fw=frame.shape[:2]
-    cols,rows=2,4; tw,th,gap,pad=150,56,8,10
+def grid_geometry(fw, fh):
+    """Systems-grid layout scaled to the display: (panel, [tile rects]).
+    Pure geometry - shared by drawing and real-mouse click hit-testing."""
+    cols,rows=2,4
+    tw=max(130,min(270,int(fw*0.118))); th=int(tw*0.38)
+    gap=max(6,int(tw*0.055)); pad=max(10,int(fw*0.008))
     pw=cols*tw+(cols+1)*gap; ph=rows*th+(rows+1)*gap
     x1,y1=fw-pad-pw,pad; x2,y2=x1+pw,y1+ph
-    overlay=frame.copy()
-    cv2.rectangle(overlay,(x1,y1),(x2,y2),(24,14,6),-1)
-    cv2.addWeighted(overlay,0.72,frame,0.28,0,frame)
-    # corner brackets + faint inner frame
-    for cx,cy,dx,dy in [(x1,y1,1,1),(x2,y1,-1,1),(x1,y2,1,-1),(x2,y2,-1,-1)]:
-        cv2.line(frame,(cx,cy),(cx+dx*26,cy),SYS_BLUE,2,cv2.LINE_AA)
-        cv2.line(frame,(cx,cy),(cx,cy+dy*26),SYS_BLUE,2,cv2.LINE_AA)
-    cv2.rectangle(frame,(x1+3,y1+3),(x2-3,y2-3),(110,75,30),1)
-    for i,(label,active,sub) in enumerate(states):
+    tiles=[]
+    for i in range(cols*rows):
         tx=x1+gap+(i%cols)*(tw+gap); ty=y1+gap+(i//cols)*(th+gap)
+        tiles.append((tx,ty,tx+tw,ty+th))
+    return (x1,y1,x2,y2), tiles
+
+def grid_tile_at(x, y, fw, fh, labels):
+    """Label of the grid tile at display coords (x,y), else None."""
+    _,tiles=grid_geometry(fw,fh)
+    for label,(x1,y1,x2,y2) in zip(labels,tiles):
+        if x1<=x<=x2 and y1<=y<=y2:
+            return label
+    return None
+
+def draw_systems_grid(frame, states, now, hover_label=None):
+    """Top-right 2x4 systems grid, sky-blue neon. Tiles are clickable
+    buttons (real mouse); hover tile glows brighter. No text outside tiles."""
+    fh,fw=frame.shape[:2]
+    (x1,y1,x2,y2),tiles=grid_geometry(fw,fh)
+    overlay=frame.copy()
+    cv2.rectangle(overlay,(x1,y1),(x2,y2),(28,16,6),-1)
+    cv2.addWeighted(overlay,0.74,frame,0.26,0,frame)
+    _neon_rect(frame,x1,y1,x2,y2,NEON_SKY,2,glow=3)
+    for cx,cy,dx,dy in [(x1,y1,1,1),(x2,y1,-1,1),(x1,y2,1,-1),(x2,y2,-1,-1)]:
+        cv2.line(frame,(cx,cy),(cx+dx*30,cy),NEON_SKY,3,cv2.LINE_AA)
+        cv2.line(frame,(cx,cy),(cx,cy+dy*30),NEON_SKY,3,cv2.LINE_AA)
+    for i,((label,active,sub),(tx,ty,tx2,ty2)) in enumerate(zip(states,tiles)):
+        tw,th=tx2-tx,ty2-ty; hover=(label==hover_label)
         fill,border,text=tile_colors(active,now,i)
-        if active:  # outer glow rings, brighter at flash peak
-            cv2.rectangle(frame,(tx-3,ty-3),(tx+tw+3,ty+th+3),
-                          tuple(int(c*0.45) for c in border),2)
-        cv2.rectangle(frame,(tx,ty),(tx+tw,ty+th),fill,-1)
-        cv2.rectangle(frame,(tx,ty),(tx+tw,ty+th),border,3 if active else 1)
-        # corner ticks
-        for cx,cy,dx,dy in [(tx,ty,1,1),(tx+tw,ty,-1,1),(tx,ty+th,1,-1),(tx+tw,ty+th,-1,-1)]:
-            cv2.line(frame,(cx,cy),(cx+dx*12,cy),border,2)
-            cv2.line(frame,(cx,cy),(cx,cy+dy*12),border,2)
-        cv2.circle(frame,(tx+tw-16,ty+16),6,border,-1,cv2.LINE_AA)  # status dot
-        _hud_text(frame,label,(tx+12,ty+26),0.58,text,2)
-        _hud_text(frame,sub,(tx+12,ty+47),0.45,border,1)
+        if hover:
+            fill=tuple(min(255,int(c*1.7)+25) for c in fill)
+        cv2.rectangle(frame,(tx,ty),(tx2,ty2),fill,-1)
+        _neon_rect(frame,tx,ty,tx2,ty2,
+                   border if active else NEON_SKY,
+                   3 if (active or hover) else 2, glow=3 if hover else 2)
+        for cx,cy,dx,dy in [(tx,ty,1,1),(tx2,ty,-1,1),(tx,ty2,1,-1),(tx2,ty2,-1,-1)]:
+            cv2.line(frame,(cx,cy),(cx+dx*14,cy),NEON_SKY,2,cv2.LINE_AA)
+            cv2.line(frame,(cx,cy),(cx,cy+dy*14),NEON_SKY,2,cv2.LINE_AA)
+        dot_r=max(5,int(tw*0.04))
+        cv2.circle(frame,(tx2-16,ty+16),dot_r+3,NEON_SKY_DIM,-1,cv2.LINE_AA)
+        cv2.circle(frame,(tx2-16,ty+16),dot_r,border,-1,cv2.LINE_AA)
+        fs=tw/250.0
+        _neon_text(frame,label,(tx+12,ty+int(th*0.46)),0.62*fs+0.25,
+                   border if active else NEON_SKY,2)
+        _neon_text(frame,sub,(tx+12,ty+int(th*0.84)),0.48*fs+0.2,
+                   border,1)
+
+def draw_fingerprint(frame, cx, cy, R, progress, now):
+    """Windows Hello / Lenovo-style fingerprint graphic: realistic ridge
+    whorl (offset nested ridges with breaks), sky-blue neon, sensor ring
+    with progress arc and a sweeping scan line. Visual only - Windows
+    never gives the app your actual fingerprint image or data; the real
+    verification is the OS Hello prompt on the laptop's sensor."""
+    # soft halo
+    for i in range(4,0,-1):
+        cv2.circle(frame,(cx,cy),R+i*10,tuple(int(c*0.10*i) for c in NEON_SKY),3,cv2.LINE_AA)
+    # ridges: nested ellipses whose centre drifts up-left toward the core,
+    # each with a rotating break so it reads as a print, not target rings
+    core_x,core_y=cx-int(R*0.10),cy-int(R*0.16)
+    ridges=13
+    for i in range(ridges):
+        t=i/(ridges-1)
+        r=int(R*(0.14+0.80*t))
+        ex=int(cx+(core_x-cx)*(1-t)); ey=int(cy+(core_y-cy)*(1-t))
+        gap_start=(i*47+int(now*14))%360
+        bright=0.45+0.55*t
+        color=tuple(int(c*bright) for c in NEON_SKY)
+        cv2.ellipse(frame,(ex,ey),(r,int(r*1.22)),-12,gap_start,gap_start+300,color,3,cv2.LINE_AA)
+        cv2.ellipse(frame,(ex,ey),(r,int(r*1.22)),-12,gap_start,gap_start+300,NEON_CORE,1,cv2.LINE_AA)
+    # core whorl
+    for i in range(3):
+        r=int(R*(0.05+0.045*i))
+        cv2.ellipse(frame,(core_x,core_y),(r,int(r*1.3)),-20,40+i*30,330+i*30,NEON_CORE,2,cv2.LINE_AA)
+    # scan sweep
+    sweep_y=int(cy-R+((now*0.55)%1.0)*2*R)
+    half=int(math.sqrt(max(0,R*R-(sweep_y-cy)**2))*0.92)
+    cv2.line(frame,(cx-half,sweep_y),(cx+half,sweep_y),(120,255,170),2,cv2.LINE_AA)
+    # sensor ring + unlock progress
+    _neon_rect(frame,cx-R-26,cy-R-34,cx+R+26,cy+R+34,NEON_SKY,2,glow=2)
+    cv2.circle(frame,(cx,cy),R+16,NEON_SKY_DIM,2,cv2.LINE_AA)
+    cv2.ellipse(frame,(cx,cy),(R+16,R+16),0,-90,-90+int(360*progress),(90,255,140),6,cv2.LINE_AA)
 
 def draw_boot(frame, progress):
-    h,w=frame.shape[:2]
-    overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(10,5,0),-1)
-    cv2.addWeighted(overlay,0.82,frame,0.18,0,frame)
-    cx,cy=w//2,int(h*0.55)
-    for i in range(6):  # fingerprint ridges: nested arcs
-        r=28+i*16
-        cv2.ellipse(frame,(cx,cy),(r,int(r*1.25)),0,200,520,HUD_CYAN,2,cv2.LINE_AA)
-    cv2.circle(frame,(cx,cy),125,HUD_GOLD,2,cv2.LINE_AA)
-    cv2.ellipse(frame,(cx,cy),(125,125),0,-90,-90+int(360*progress),HUD_GOLD,6,cv2.LINE_AA)
-    _hud_text(frame,'WELCOME BOSS',(cx-170,int(h*0.16)),1.5,HUD_GOLD,3)
-    _hud_text(frame,'SCAN FINGERPRINT TO UNLOCK',(cx-255,int(h*0.24)),0.9,HUD_CYAN,2)
-    _hud_text(frame,hello_status,(cx-300,int(h*0.82)),0.65,HUD_GOLD,2)
-    _hud_text(frame,'or hold index fingertip on print 1.5s',(cx-255,int(h*0.88)),0.7,HUD_CYAN,2)
-    _hud_text(frame,'Hello verifies via Windows - app never sees fingerprint (u = skip)',(cx-360,int(h*0.94)),0.55,(180,180,180),1)
+    h,w=frame.shape[:2]; now=time.time()
+    overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(12,6,2),-1)
+    cv2.addWeighted(overlay,0.84,frame,0.16,0,frame)
+    cx,cy=w//2,int(h*0.56); R=max(90,min(190,int(min(w,h)*0.20)))
+    draw_fingerprint(frame,cx,cy,R,progress,now)
+    def centred(text,y,scale,color,thick=2,neon=True):
+        (tw,_),_=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,thick)
+        fn=_neon_text if neon else _hud_text
+        fn(frame,text,(cx-tw//2,y),scale,color,thick)
+    centred('WELCOME BOSS',int(h*0.13),1.5,HUD_GOLD,3)
+    centred('Touch fingerprint sensor',int(h*0.20),1.0,NEON_SKY,2)
+    centred(hello_status,int(h*0.86),0.7,HUD_GOLD,2)
+    centred('or hold index fingertip on print 1.5s  (u = skip, f = retry Hello)',
+            int(h*0.915),0.62,NEON_SKY,1)
+    centred('Windows Hello verifies on your laptop sensor - app never sees your fingerprint',
+            int(h*0.955),0.52,(190,190,190),1,neon=False)
     for x,y,dx,dy in [(30,30,1,1),(w-30,30,-1,1),(30,h-30,1,-1),(w-30,h-30,-1,-1)]:
-        cv2.line(frame,(x,y),(x+dx*60,y),HUD_CYAN,3); cv2.line(frame,(x,y),(x,y+dy*60),HUD_CYAN,3)
+        cv2.line(frame,(x,y),(x+dx*64,y),NEON_SKY,3,cv2.LINE_AA)
+        cv2.line(frame,(x,y),(x,y+dy*64),NEON_SKY,3,cv2.LINE_AA)
 
 def draw_wheel(frame, hover):
     h,w=frame.shape[:2]; cx,cy=w//2,h//2; R=min(w,h)//3
@@ -834,7 +972,7 @@ def voice(stop_event):
         frames = []
         with sr.Microphone() as mic:
             listening = True
-            print('MIC ON - speak, separate fists to finish')
+            print('MIC ON - speak, close fist / separate fists to finish')
             while not stop_event.is_set():
                 frames.append(mic.stream.read(mic.CHUNK))
             sample_rate, sample_width = mic.SAMPLE_RATE, mic.SAMPLE_WIDTH
@@ -863,12 +1001,92 @@ def start_voice():
 
 
 def end_voice():
-    """Separate fists = end of command: stop recording/mic now, then act."""
+    """End of command (fist close / separate fists / tile): stop mic, act."""
     if stop_recording is not None:
         stop_recording.set()
 
 
+WIN = 'Gesture Cursor - q quit'
 W, H = pyautogui.size()
+
+def fill_crop_box(w, h, target_w, target_h):
+    """Centre-crop box (x1,y1,x2,y2) so a w x h frame fills the target
+    aspect with no distortion (fullscreen fill). Pure geometry."""
+    scale=max(target_w/w, target_h/h)
+    cw,ch=int(target_w/scale),int(target_h/scale)
+    x1,y1=(w-cw)//2,(h-ch)//2
+    return x1,y1,x1+cw,y1+ch
+
+def fit_fill(frame, target_w, target_h):
+    h,w=frame.shape[:2]
+    x1,y1,x2,y2=fill_crop_box(w,h,target_w,target_h)
+    return cv2.resize(frame[y1:y2,x1:x2],(target_w,target_h),
+                      interpolation=cv2.INTER_LINEAR)
+
+def set_fullscreen(on):
+    global fullscreen
+    fullscreen=bool(on)
+    cv2.setWindowProperty(WIN,cv2.WND_PROP_FULLSCREEN,
+                          cv2.WINDOW_FULLSCREEN if on else cv2.WINDOW_NORMAL)
+    if not on:
+        cv2.resizeWindow(WIN,1280,720)
+    print('fullscreen' if on else 'windowed (F11 = fullscreen)')
+
+def _on_mouse(event, x, y, flags, param):
+    """Real mouse: track hover, queue tile clicks for the main loop."""
+    global mouse_pos
+    mouse_pos=(x,y)
+    if event==cv2.EVENT_LBUTTONDOWN:
+        pending_tile_clicks.append((x,y))
+
+def handle_tile_click(label):
+    """Direct on/off from clicking a systems-grid tile."""
+    global enabled, keyboard_open, scroll_enabled, wheel_open
+    global cursor_enabled, click_enabled, unlocked, hello_started
+    if label=='CURSOR':
+        cursor_enabled=not cursor_enabled
+    elif label=='CLICK':
+        click_enabled=not click_enabled
+    elif label=='MIC':
+        if voice_busy:
+            mic_ctrl.cancel(); end_voice()
+        else:
+            start_voice()
+    elif label=='KEYBOARD':
+        keyboard_open=not keyboard_open
+    elif label=='ON/OFF':
+        enabled=not enabled
+        if not enabled:
+            mic_ctrl.cancel(); end_voice()
+    elif label=='SCROLL':
+        scroll_enabled=not scroll_enabled
+    elif label=='HELLO':
+        if unlocked:
+            unlocked=False; hello_started=False  # lock again
+        elif '...' not in hello_status:
+            hello_started=False; start_hello_unlock()
+    elif label=='WHEEL':
+        wheel_open=not wheel_open
+    print('tile click:',label)
+
+def process_tile_clicks(fw, fh, labels):
+    while pending_tile_clicks:
+        x,y=pending_tile_clicks.pop(0)
+        label=grid_tile_at(x,y,fw,fh,labels)
+        if label:
+            handle_tile_click(label)
+
+def hover_tile(fw, fh, labels):
+    return grid_tile_at(mouse_pos[0],mouse_pos[1],fw,fh,labels)
+
+def read_key():
+    """(key&255, is_f11). waitKeyEx for F11 (Linux 65480 / Windows
+    VK_F11<<16); plain keys still come through the low byte."""
+    k=cv2.waitKeyEx(1)
+    if k<0:
+        return 255, False
+    return k & 255, k in (65480, 7995392)
+
 # model_complexity=0 = fastest hand tracking; tracking confidence keeps it
 # locked on between frames instead of re-detecting from scratch.
 hands = mp.solutions.hands.Hands(max_num_hands=2, model_complexity=0,
@@ -891,6 +1109,7 @@ last_cursor_px = None
 fists_together_since = None  # when both fists first came together
 fists_apart_since = None     # when they first separated (release grace)
 mic_gesture_active = False   # True while fists-together is holding mic open
+mic_ctrl = MicGestureController()  # call-me sign hold = mic on, fist = off
 suppress_until = 0.0
 unlock_tracker = UnlockTracker(); unlock_progress = 0.0
 scroll_acc = ScrollAccumulator(); pinch_active = False; pinch_tap_edge = False
@@ -914,6 +1133,11 @@ def fingertip_norm(lm):
     y = (lm[8].y - CURSOR_MARGIN_Y) / (1 - 2 * CURSOR_MARGIN_Y)
     return min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
 
+
+cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
+cv2.setMouseCallback(WIN, _on_mouse)
+cv2.moveWindow(WIN, 0, 0)
+set_fullscreen(True)   # fully fullscreen; F11 toggles windowed
 
 while True:
     ok, frame = cap.read()
@@ -944,7 +1168,12 @@ while True:
         pinch_active = new_pinch
     else:
         pinch_active = False; scroll_acc.reset()
+    frame = fit_fill(frame, W, H)  # camera fills the whole screen
     fh, fw = frame.shape[:2]
+    tile_labels = [t[0] for t in system_states(
+        enabled, False, False, False, keyboard_open, scroll_enabled,
+        False, unlocked, wheel_open, cursor_enabled, click_enabled)]
+    process_tile_clicks(fw, fh, tile_labels)
 
     # --- v14 fingerprint gesture-unlock boot -----------------------------
     if not unlocked:
@@ -955,12 +1184,15 @@ while True:
         draw_boot(frame, unlock_progress)
         draw_systems_grid(frame, system_states(
             enabled, cursor_lm is not None, False, False, keyboard_open,
-            scroll_enabled, False, unlocked, wheel_open), now)
+            scroll_enabled, False, unlocked, wheel_open,
+            cursor_enabled, click_enabled), now,
+            hover_label=hover_tile(fw, fh, tile_labels))
         if done:
             unlocked = True; print('UNLOCKED - welcome boss')
-        cv2.imshow('Gesture Cursor - q quit', frame)
+        cv2.imshow(WIN, frame)
         start_hello_unlock()  # after window exists, so prompt can attach to it
-        key = cv2.waitKey(1) & 255
+        key, f11 = read_key()
+        if f11: set_fullscreen(not fullscreen)
         if key == ord('q'): break
         if key == ord('u'): unlocked = True
         if key == ord('f') and '...' not in hello_status:  # retry Hello
@@ -973,7 +1205,7 @@ while True:
     # or pick CLOSE. Peace is edge-triggered: you must release the sign
     # before it can toggle again, so holding peace can never re-close it.
     peace_now = (click_lm is not None and peace_state(click_lm)
-                 and not mic_gesture_active)
+                 and not mic_gesture_active and not mic_ctrl.active)
     if peace_now and peace_armed:
         if peace_since is None: peace_since = now
         elif now-peace_since >= 0.5:
@@ -993,11 +1225,11 @@ while True:
         choice = WHEEL_SECTORS[hover_sector]
         if choice == 'ON/OFF':
             enabled = not enabled
-            if not enabled: end_voice()
+            if not enabled: mic_ctrl.cancel(); end_voice()
         elif choice == 'KEYBOARD': keyboard_open = not keyboard_open
         elif choice == 'SCROLL': scroll_enabled = not scroll_enabled
         elif choice == 'MIC':
-            if voice_busy: end_voice()
+            if voice_busy: mic_ctrl.cancel(); end_voice()
             else: start_voice()
         elif choice == 'SHOT':
             path = os.path.expanduser('~/Pictures/gesture-screenshot-{}.png'.format(datetime.datetime.now().strftime('%Y%m%d-%H%M%S')))
@@ -1023,11 +1255,27 @@ while True:
     else:
         scroll_acc.reset()
 
-    # --- two-fists-together mic control ----------------------------------
+    # --- call-me sign mic control (easy gesture) -------------------------
+    # Thumb+pinky out, middle fingers curled, hold 0.5s = mic ON;
+    # close that hand into a fist = mic OFF + execute. Two fists below
+    # still works as backup.
+    call_now = (click_lm is not None and call_me_state(click_lm))
+    mic_event = None
+    if enabled and not wheel_open and not keyboard_open:
+        mic_event = mic_ctrl.update(call_now, click_hand_fist, now)
+    elif mic_ctrl.active:
+        mic_ctrl.cancel(); end_voice()
+    if mic_event == 'start' and not voice_busy:
+        start_voice(); print('MIC ON (call-me sign) - fist to finish')
+    elif mic_event == 'end':
+        suppress_until = now + SUPPRESS_AFTER_RELEASE
+        end_voice(); print('MIC OFF (fist) - executing')
+
+    # --- two-fists-together mic control (backup) -------------------------
     # Both fists close/touching = mic ON. Separate/open = mic OFF + execute.
     fists = [hand.landmark for hand in landmarks if is_fist(hand.landmark)]
     together = False
-    if enabled and not wheel_open and not keyboard_open and len(fists) >= 2:
+    if enabled and not mic_ctrl.active and not wheel_open and not keyboard_open and len(fists) >= 2:
         (x1, y1), (x2, y2) = palm_centre(fists[0]), palm_centre(fists[1])
         dist = math.hypot(x1 - x2, y1 - y2)
         # Hysteresis: tighter threshold to start, wider to end, no flicker.
@@ -1056,12 +1304,14 @@ while True:
     # Click pauses ONLY for the mic gesture (both fists together), being
     # disabled, or just after separating. A right fist on its own, or with
     # the left hand also a fist but apart, is a click.
-    click_allowed = (enabled and not together and not mic_gesture_active
+    click_allowed = (enabled and click_enabled and not together
+                     and not mic_gesture_active and not mic_ctrl.active
+                     and not call_now
                      and now >= suppress_until and not wheel_open and not keyboard_open)
     click_hand_visible = False
     if click_lm is not None:
         click_hand_visible = True; click_hand_seen_at = now
-    cursor_live = (enabled and not together and not mic_gesture_active
+    cursor_live = (enabled and cursor_enabled and not together and not mic_gesture_active
             and now >= suppress_until and not wheel_open and not keyboard_open
             and not (scroll_enabled and pinch_active)
             and cursor_lm is not None)
@@ -1090,13 +1340,15 @@ while True:
     if keyboard_open: draw_keyboard(frame, hover_key)
     draw_systems_grid(frame, system_states(
         enabled, cursor_live, click.down,
-        listening or voice_busy or mic_gesture_active,
+        listening or voice_busy or mic_gesture_active or mic_ctrl.active,
         keyboard_open, scroll_enabled,
         scroll_enabled and pinch_active and enabled
         and not wheel_open and not keyboard_open,
-        unlocked, wheel_open), now)
-    cv2.imshow('Gesture Cursor - q quit', frame)
-    key = cv2.waitKey(1) & 255
+        unlocked, wheel_open, cursor_enabled, click_enabled), now,
+        hover_label=hover_tile(fw, fh, tile_labels))
+    cv2.imshow(WIN, frame)
+    key, f11 = read_key()
+    if f11: set_fullscreen(not fullscreen)
     if key == ord('q'): break
     if key == 27:  # Esc closes wheel/keyboard, never quits
         if wheel_open: wheel_open = False
@@ -1105,7 +1357,7 @@ while True:
     if key == ord('k'): keyboard_open = not keyboard_open
     if key == ord('o'):
         enabled = not enabled
-        if not enabled: end_voice()
+        if not enabled: mic_ctrl.cancel(); end_voice()
 
 if click.down:
     pyautogui.mouseUp()

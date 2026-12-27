@@ -1,5 +1,31 @@
 # Changelog
 
+## 14.0.6 — Dec 27, 2026
+- Systems grid more futuristic: sky-blue neon glow layered around every
+  tile and panel (halo borders tightening to a bright core) and neon
+  glow lettering on labels/state words. Green flash = active, blue =
+  resting, preserved.
+- Fully fullscreen: app opens filling the whole screen, camera view
+  centre-cropped/scaled to fill (no distortion), grid/HUD/keyboard
+  layout scales with display size, cursor mapping still proportional
+  full-screen. F11 toggles windowed/fullscreen; Esc still only closes
+  wheel/keyboard, q quits.
+- Grid tiles are clickable buttons (real mouse click, hover glow):
+  CURSOR on/off, CLICK on/off, MIC start/stop, KEYBOARD open/close,
+  ON/OFF, SCROLL setting, HELLO retry (locked) / lock again (unlocked),
+  WHEEL open/close.
+- Easier mic gesture: "call me" phone sign (thumb + pinky out, middle
+  fingers curled) hold 0.5s = mic ON, close that hand into a fist =
+  mic OFF + execute. Chosen over open palm (resting open hand would
+  false-trigger) and thumb-to-ear (needs face tracking); pure landmark
+  ratios, 60s safety stop, must release sign before re-triggering.
+  Two-fists-together still works as backup.
+- Boot fingerprint redrawn Windows Hello / Lenovo-style: realistic
+  ridge whorl with breaks, neon sensor frame, scanning sweep,
+  "Touch fingerprint sensor". Graphic is visual only - Windows never
+  gives the app your actual fingerprint image/data; real verification
+  is the OS Hello prompt on the laptop sensor.
+
 ## 14.0.5 — Dec 27, 2026
 - Visual overhaul: all status writing removed (top-left mic/click lines,
   bottom help line, top-right CONTROL OFF). Replaced with a futuristic
