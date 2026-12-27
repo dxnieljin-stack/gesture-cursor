@@ -22,6 +22,10 @@ jobs:
           pip install -r requirements.txt
       - name: Smoke test mediapipe solutions shim
         run: python -c "import mp_solutions_compat; import mediapipe as mp; assert hasattr(mp, 'solutions'), 'mp.solutions missing'; print('mp.solutions OK')"
+      - name: Smoke test Windows Hello import (guarded, no prompt)
+        run: |
+          python -m py_compile gesture_cursor.py app.py
+          python -c "from winrt.windows.security.credentials.ui import UserConsentVerifier; print('UserConsentVerifier import OK:', UserConsentVerifier)"
       - name: Build exe (PyInstaller one-folder)
         run: pyinstaller GestureCursor.spec
       - name: Package release zip + manifest
