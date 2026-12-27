@@ -2,6 +2,8 @@ mediapipe==0.10.35
 mp-solutions-compat
 opencv-python
 pyautogui
+Pillow
+numpy
 SpeechRecognition
 pyaudio
 pyinstaller

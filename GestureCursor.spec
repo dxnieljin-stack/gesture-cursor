@@ -1,16 +1,61 @@
 # PyInstaller one-folder Windows build. Run on Windows (or GitHub Actions):
 #   pyinstaller GestureCursor.spec
 # Output: dist/GestureCursor/GestureCursor.exe (+ _internal/)
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+#
+# NOTE: app.py loads gesture_cursor.py via runpy.run_path, so PyInstaller's
+# static analysis of app.py alone does NOT see gesture_cursor.py's imports
+# (cv2, pyautogui, mediapipe, tkinter, speech_recognition...). Every runtime
+# dependency must therefore be collected explicitly below, or the packaged
+# exe crashes at launch with ModuleNotFoundError (v14.0.0: pyautogui).
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 datas = [("gesture_cursor.py", "."), ("update_config.json", ".")]
+binaries = []
+hidden = []
+
+# Packages imported by gesture_cursor.py (top-level and lazy voice import),
+# plus pyautogui's own runtime dependencies.
+for pkg in (
+    "mediapipe",
+    "cv2",
+    "pyautogui",
+    "speech_recognition",
+    "pyaudio",
+    "PIL",
+    "numpy",
+):
+    pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+    datas += pkg_datas
+    binaries += pkg_binaries
+    hidden += pkg_hidden
+
 datas += collect_data_files("mediapipe")
-hidden = collect_submodules("mediapipe") + ["speech_recognition", "pyaudio"]
+hidden += collect_submodules("mediapipe")
+hidden += [
+    # gesture_cursor.py direct imports
+    "cv2",
+    "pyautogui",
+    "mediapipe",
+    "tkinter",
+    "speech_recognition",
+    "pyaudio",
+    # pyautogui runtime dependencies (imported dynamically by pyautogui)
+    "pygetwindow",
+    "pymsgbox",
+    "pytweening",
+    "pyscreeze",
+    "pyrect",
+    "mouseinfo",
+    "PIL",
+    "PIL.Image",
+    "numpy",
+]
+hidden = sorted(set(hidden))
 
 a = Analysis(
     ["app.py"],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hidden,
     hookspath=[],
