@@ -1,0 +1,1 @@
+{"_comment":"FILL THIS IN: set github_owner and github_repo to YOUR GitHub repo that publishes releases. Default below is a placeholder guess based on your other repo - change it if you name the repo differently.","check_timeout_seconds":5,"enabled":true,"github_owner":"dxnieljin-stack","github_repo":"gesture-cursor"}

@@ -1,0 +1,86 @@
+# GestureCursor Desktop v14.0.0 — Windows app with auto-update
+
+Left index cursor, right fist click/hold, two fists together = mic on /
+separate = off + execute, pinch scroll, air keyboard, WELCOME BOSS
+fingerprint gesture-unlock, HUD command wheel (ON/OFF inside).
+
+**Honest status:** packaged on Linux. The Windows exe is built by GitHub
+Actions (below) and has NOT been launch-tested on a Windows machine yet.
+Updater logic is unit/mock-tested; first real update is the true test.
+
+## One-time setup (exact steps)
+
+1. On github.com, create a new **public** repo named `gesture-cursor`
+   (public so the app can download releases without a login token).
+   If you use a different name/owner, edit `update_config.json`
+   (`github_owner` / `github_repo`) to match BEFORE pushing.
+2. Unzip `gesture-cursor-desktop.zip`. In that folder, open a terminal:
+   ```
+   git init
+   git add .
+   git commit -m "GestureCursor v14.0.0"
+   git branch -M main
+   git remote add origin https://github.com/dxnieljin-stack/gesture-cursor.git
+   git push -u origin main
+   ```
+   (Change the URL if your repo owner/name differ.)
+3. Tag the first release — this triggers the Windows build:
+   ```
+   git tag v14.0.0
+   git push origin v14.0.0
+   ```
+4. Wait ~5-10 min, then on GitHub open your repo → **Releases** →
+   download `gesture-cursor-windows.zip`.
+5. Unzip it anywhere (e.g. Desktop). Open the `GestureCursor` folder and
+   double-click **GestureCursor.exe**. No Python install needed.
+   - Windows SmartScreen may warn (unsigned app): **More info → Run anyway**.
+   - Keep the whole folder together; `update_config.json` sits beside the exe.
+   - Optional shortcut: right-click exe → Send to → Desktop.
+
+## Auto-update (after first install: automatic)
+
+Every launch, the app checks your repo's latest GitHub Release. If newer:
+downloads `gesture-cursor-windows.zip`, verifies SHA-256 (from
+`manifest.json`) and that the exe is inside, stages it, swaps files
+(keeping your `update_config.json`, old exe saved to `backup_prev/`),
+relaunches into the new version. No network / no release / bad download =
+runs current version normally. It cannot brick itself on a failed check.
+Skip once: run `GestureCursor.exe --no-update`.
+
+## Publishing a future version (e.g. v14.1.0)
+
+1. Edit code, bump `VERSION` in `version.py`, add a `CHANGELOG.md` entry.
+2. `git add . && git commit -m "v14.1.0" && git push`
+3. `git tag v14.1.0 && git push origin v14.1.0`
+4. GitHub Actions builds the Windows exe and publishes the release.
+   Every installed copy updates itself on next launch. Done.
+
+## Build locally on Windows instead (optional)
+
+Python 3.12 64-bit, in this folder:
+```
+pip install -r requirements.txt
+pyinstaller GestureCursor.spec
+```
+Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
+`update_config.json` beside it.
+
+## Controls (v14)
+
+- Left index: cursor. Right fist close: click/hold, open: release.
+- Two fists together: mic ON, speak; separate: mic OFF + execute.
+- Pinch left thumb+index + move up/down: scroll.
+- Peace sign (right hand) ~0.6s or `h`: HUD wheel — ON/OFF, KEYBOARD,
+  SCROLL, MIC, SHOT, VOLUME, CLOSE. Point + right fist tap to select.
+- Air keyboard: HUD wheel or `k`. Hover key, tap to type.
+- Startup: hold left index on fingerprint ~1.5s to unlock (`u` skips).
+  Gesture unlock only, NOT biometric security.
+- Keys: `h` wheel, `k` keyboard, `o` ON/OFF, `u` skip unlock, `q` quit.
+- Full voice command list: see gesture_cursor.py / v14 README notes in code.
+
+## Files
+
+`app.py` launcher · `gesture_cursor.py` v14 app · `updater.py` auto-updater ·
+`version.py` · `update_config.json` (fill in your repo) ·
+`GestureCursor.spec` PyInstaller · `.github/workflows/build-release.yml` ·
+`tests/test_updater.py` · `CHANGELOG.md`
