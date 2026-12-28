@@ -1,5 +1,22 @@
 # Changelog
 
+## 14.1.0 — Dec 28, 2026
+- Clean UI, overlap bugs fixed (D's screenshot): neon text was drawn in
+  4 thick passes so letters ghosted/doubled; now one soft halo + core.
+  Boot status no longer repeats the "Touch fingerprint sensor" heading.
+  Grid labels auto-fit tile width and clear the status dot (KEYBOARD /
+  ON/OFF no longer collide); panel tiles fit exactly inside the panel.
+- Camera hidden during normal use: fingerprint unlock -> quick 3-second
+  hand calibration (countdown ring) -> camera view disappears. Gestures
+  keep running; you just don't see yourself.
+- Top-right systems panel stays stuck on screen (always-on-top),
+  collapsible to a thin bar ([-] / [+] header button or `c` key).
+- Minimize: [_] header button or `m` key minimizes the panel so the
+  laptop is fully usable; gestures keep running, restore from taskbar.
+- Air keyboard opens in its own always-on-top window in front of all
+  other windows (bottom of screen); HUD wheel likewise centred on top.
+- Re-locking via HELLO tile returns to the fullscreen fingerprint boot.
+
 ## 14.0.6 — Dec 27, 2026
 - Systems grid more futuristic: sky-blue neon glow layered around every
   tile and panel (halo borders tightening to a bright core) and neon

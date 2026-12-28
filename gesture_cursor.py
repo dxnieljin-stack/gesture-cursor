@@ -22,7 +22,14 @@ keyboard_open = False
 scroll_enabled = True
 cursor_enabled = True    # CURSOR tile toggle
 click_enabled = True     # CLICK tile toggle
-fullscreen = True        # F11 toggles windowed
+fullscreen = True        # boot/calibration fullscreen; panel after unlock
+panel_collapsed = False  # top-right panel collapsed to a thin bar
+panel_minimized = False  # panel window minimized (gestures keep running)
+calibrating_until = 0.0  # 3s hand calibration after unlock, then camera hides
+calibration_done = False
+kb_window_open = False   # separate always-on-top keyboard window exists
+wheel_window_open = False
+_last_topmost = 0.0
 mouse_pos = (-1, -1)     # real mouse position in display coords (hover)
 pending_tile_clicks = [] # (x,y) real mouse clicks queued by OpenCV callback
 listening = False          # True only while the mic stream is actually open/recording
@@ -327,14 +334,23 @@ def _hud_text(frame,text,pos,scale=0.8,color=HUD_CYAN,thick=2):
 NEON_SKY=(255,215,110)       # BGR sky-blue neon
 NEON_SKY_DIM=(150,110,40)
 NEON_CORE=(255,245,225)      # near-white hot core of the neon tube
+def fit_scale(text, max_w, scale, thick=2):
+    """Shrink font scale until text fits max_w px (no clipping/overlap)."""
+    while scale > 0.3:
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        if tw <= max_w:
+            return scale
+        scale *= 0.92
+    return scale
+
 def _neon_text(frame,text,pos,scale=0.6,color=NEON_SKY,thick=2):
-    """Sky-blue neon lettering: wide dim halo, mid glow, bright core."""
-    for t,c in ((thick+7,NEON_SKY_DIM),(thick+4,tuple(int(v*0.55) for v in color)),
-                (thick+1,color)):
-        cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,c,t,cv2.LINE_AA)
-    cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,NEON_CORE,
-                max(1,thick-1),cv2.LINE_AA)
-def _neon_rect(frame,x1,y1,x2,y2,color=NEON_SKY,thick=2,glow=3):
+    """Clean neon lettering: ONE soft halo pass + bright core.
+    (Old version drew 4 thick passes; at large sizes the halos read as
+    duplicated/ghost text - the overlap bug in D's screenshot.)"""
+    cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,
+                tuple(int(v*0.22) for v in color),thick+2,cv2.LINE_AA)
+    cv2.putText(frame,text,pos,cv2.FONT_HERSHEY_SIMPLEX,scale,color,thick,cv2.LINE_AA)
+def _neon_rect(frame,x1,y1,x2,y2,color=NEON_SKY,thick=2,glow=2):
     """Layered neon border: faint outer halos tightening to a bright core."""
     for i in range(glow,0,-1):
         c=tuple(int(v*(0.16+0.14*(glow-i))) for v in color)
@@ -515,33 +531,47 @@ def tile_colors(active, now, index=0):
         return fill, border, (210,255,220)
     return (62,38,14), (200,140,45), (255,205,140)
 
-def grid_geometry(fw, fh):
-    """Systems-grid layout scaled to the display: (panel, [tile rects]).
-    Pure geometry - shared by drawing and real-mouse click hit-testing."""
+def grid_geometry(fw, fh, ox=0, oy=0):
+    """Systems-grid layout: (panel, [tile rects]). ox/oy = panel origin
+    inside the canvas (header bar above the grid in panel mode)."""
     cols,rows=2,4
-    tw=max(130,min(270,int(fw*0.118))); th=int(tw*0.38)
-    gap=max(6,int(tw*0.055)); pad=max(10,int(fw*0.008))
+    if ox==0 and oy==0:
+        tw=max(130,min(270,int(fw*0.118))); gap=max(6,int(tw*0.055))
+    else:  # panel canvas: tiles must fit inside panel width exactly
+        gap=12; tw=(fw-2*ox-3*gap)//2
+    th=int(tw*0.40)
+    pad=max(10,int(fw*0.008)) if ox==0 else 8
     pw=cols*tw+(cols+1)*gap; ph=rows*th+(rows+1)*gap
-    x1,y1=fw-pad-pw,pad; x2,y2=x1+pw,y1+ph
+    x1,y1=(fw-pad-pw if ox==0 else ox), (pad if oy==0 else oy)
+    x2,y2=x1+pw,y1+ph
     tiles=[]
     for i in range(cols*rows):
         tx=x1+gap+(i%cols)*(tw+gap); ty=y1+gap+(i//cols)*(th+gap)
         tiles.append((tx,ty,tx+tw,ty+th))
     return (x1,y1,x2,y2), tiles
 
-def grid_tile_at(x, y, fw, fh, labels):
-    """Label of the grid tile at display coords (x,y), else None."""
-    _,tiles=grid_geometry(fw,fh)
+def panel_geometry(screen_w):
+    """Panel window size/pos: stuck top-right. Returns (w,h,x,y,header_h).
+    Collapsed = thin bar only."""
+    pw=max(340,min(560,int(screen_w*0.30)))
+    header=44
+    _,tiles=grid_geometry(pw,0,ox=8,oy=header)
+    ph=tiles[-1][3]+16
+    return pw,ph,screen_w-pw-12,12,header
+
+def grid_tile_at(x, y, fw, fh, labels, ox=0, oy=0):
+    """Label of the grid tile at coords (x,y), else None."""
+    _,tiles=grid_geometry(fw,fh,ox,oy)
     for label,(x1,y1,x2,y2) in zip(labels,tiles):
         if x1<=x<=x2 and y1<=y<=y2:
             return label
     return None
 
-def draw_systems_grid(frame, states, now, hover_label=None):
+def draw_systems_grid(frame, states, now, hover_label=None, ox=0, oy=0):
     """Top-right 2x4 systems grid, sky-blue neon. Tiles are clickable
     buttons (real mouse); hover tile glows brighter. No text outside tiles."""
     fh,fw=frame.shape[:2]
-    (x1,y1,x2,y2),tiles=grid_geometry(fw,fh)
+    (x1,y1,x2,y2),tiles=grid_geometry(fw,fh,ox,oy)
     overlay=frame.copy()
     cv2.rectangle(overlay,(x1,y1),(x2,y2),(28,16,6),-1)
     cv2.addWeighted(overlay,0.74,frame,0.26,0,frame)
@@ -561,14 +591,14 @@ def draw_systems_grid(frame, states, now, hover_label=None):
         for cx,cy,dx,dy in [(tx,ty,1,1),(tx2,ty,-1,1),(tx,ty2,1,-1),(tx2,ty2,-1,-1)]:
             cv2.line(frame,(cx,cy),(cx+dx*14,cy),NEON_SKY,2,cv2.LINE_AA)
             cv2.line(frame,(cx,cy),(cx,cy+dy*14),NEON_SKY,2,cv2.LINE_AA)
-        dot_r=max(5,int(tw*0.04))
-        cv2.circle(frame,(tx2-16,ty+16),dot_r+3,NEON_SKY_DIM,-1,cv2.LINE_AA)
-        cv2.circle(frame,(tx2-16,ty+16),dot_r,border,-1,cv2.LINE_AA)
-        fs=tw/250.0
-        _neon_text(frame,label,(tx+12,ty+int(th*0.46)),0.62*fs+0.25,
+        dot_r=max(4,int(tw*0.032))
+        cv2.circle(frame,(tx2-14,ty+14),dot_r,border,-1,cv2.LINE_AA)
+        # label fitted to tile width minus dot space: never overlaps dot
+        ls=fit_scale(label,tw-44,0.72,2)
+        _neon_text(frame,label,(tx+12,ty+int(th*0.48)),ls,
                    border if active else NEON_SKY,2)
-        _neon_text(frame,sub,(tx+12,ty+int(th*0.84)),0.48*fs+0.2,
-                   border,1)
+        ss=fit_scale(sub,tw-24,0.52,1)
+        _neon_text(frame,sub,(tx+12,ty+int(th*0.86)),ss,border,1)
 
 def draw_fingerprint(frame, cx, cy, R, progress, now):
     """Windows Hello / Lenovo-style fingerprint graphic: realistic ridge
@@ -609,22 +639,46 @@ def draw_boot(frame, progress):
     h,w=frame.shape[:2]; now=time.time()
     overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(12,6,2),-1)
     cv2.addWeighted(overlay,0.84,frame,0.16,0,frame)
-    cx,cy=w//2,int(h*0.56); R=max(90,min(190,int(min(w,h)*0.20)))
+    cx,cy=w//2,int(h*0.54); R=max(90,min(190,int(min(w,h)*0.19)))
     draw_fingerprint(frame,cx,cy,R,progress,now)
     def centred(text,y,scale,color,thick=2,neon=True):
+        scale=fit_scale(text,int(w*0.86),scale,thick)
         (tw,_),_=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,thick)
         fn=_neon_text if neon else _hud_text
         fn(frame,text,(cx-tw//2,y),scale,color,thick)
-    centred('WELCOME BOSS',int(h*0.13),1.5,HUD_GOLD,3)
-    centred('Touch fingerprint sensor',int(h*0.20),1.0,NEON_SKY,2)
-    centred(hello_status,int(h*0.86),0.7,HUD_GOLD,2)
+    centred('WELCOME BOSS',int(h*0.11),1.5,HUD_GOLD,3)
+    centred('Touch fingerprint sensor',int(h*0.175),1.0,NEON_SKY,2)
+    # status line must not repeat the heading (that was the double text)
+    status=hello_status
+    if status.lower().startswith('touch fingerprint'):
+        status='Waiting for Windows Hello...'
+    centred(status,int(h*0.845),0.7,HUD_GOLD,2)
     centred('or hold index fingertip on print 1.5s  (u = skip, f = retry Hello)',
-            int(h*0.915),0.62,NEON_SKY,1)
+            int(h*0.895),0.62,NEON_SKY,1)
     centred('Windows Hello verifies on your laptop sensor - app never sees your fingerprint',
-            int(h*0.955),0.52,(190,190,190),1,neon=False)
+            int(h*0.94),0.52,(190,190,190),1,neon=False)
     for x,y,dx,dy in [(30,30,1,1),(w-30,30,-1,1),(30,h-30,1,-1),(w-30,h-30,-1,-1)]:
         cv2.line(frame,(x,y),(x+dx*64,y),NEON_SKY,3,cv2.LINE_AA)
         cv2.line(frame,(x,y),(x,y+dy*64),NEON_SKY,3,cv2.LINE_AA)
+
+def draw_calibration(frame, remaining, hand_seen):
+    """3-second hand/body calibration after unlock; camera hides after."""
+    h,w=frame.shape[:2]
+    overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(12,6,2),-1)
+    cv2.addWeighted(overlay,0.72,frame,0.28,0,frame)
+    cx,cy=w//2,h//2
+    frac=max(0.0,min(1.0,1.0-remaining/3.0))
+    cv2.circle(frame,(cx,cy),110,NEON_SKY_DIM,3,cv2.LINE_AA)
+    cv2.ellipse(frame,(cx,cy),(110,110),0,-90,-90+int(360*frac),(90,255,140),8,cv2.LINE_AA)
+    def centred(text,y,scale,color,thick=2):
+        scale=fit_scale(text,int(w*0.86),scale,thick)
+        (tw,_),_=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,thick)
+        _neon_text(frame,text,(cx-tw//2,y),scale,color,thick)
+    centred('CALIBRATING',cy-170,1.2,HUD_GOLD,3)
+    centred(str(max(1,math.ceil(remaining))),cy+28,1.6,NEON_SKY,3)
+    centred('Hold your hand up where you will use it' if hand_seen
+            else 'Show your hand to the camera',cy+190,0.8,NEON_SKY,2)
+    centred('Camera hides when this finishes',cy+235,0.7,NEON_SKY,1)
 
 def draw_wheel(frame, hover):
     h,w=frame.shape[:2]; cx,cy=w//2,h//2; R=min(w,h)//3
@@ -653,6 +707,32 @@ def draw_keyboard(frame, hover):
         color=HUD_GOLD if label==hover else HUD_CYAN
         cv2.rectangle(frame,(x1,y1),(x2,y2),color,3 if label==hover else 1)
         _hud_text(frame,label,(x1+8,y2-12),0.7,color,2)
+
+def keyboard_canvas(hover):
+    """Keyboard-only canvas for its always-on-top window (bottom of screen)."""
+    import numpy as np
+    kw, kh = W, int(H*0.52)
+    canvas=np.zeros((kh,kw,3),dtype='uint8'); canvas[:]=(18,12,6)
+    _neon_rect(canvas,2,2,kw-3,kh-3,NEON_SKY,2,glow=1)
+    _neon_text(canvas,'KEYBOARD - hover + fist/pinch tap, Esc closes',
+               (24,36),fit_scale('KEYBOARD - hover + fist/pinch tap, Esc closes',kw-48,0.7,2),HUD_GOLD,2)
+    # reuse keyboard_rects on a virtual full-height frame, shifted up
+    for label,x1,y1,x2,y2 in keyboard_rects(kw,H):
+        y1-=int(H*0.48); y2-=int(H*0.48)
+        if y2<44: continue
+        color=HUD_GOLD if label==hover else HUD_CYAN
+        cv2.rectangle(canvas,(x1,y1),(x2,y2),color,3 if label==hover else 1)
+        ks=fit_scale(label,x2-x1-20,1.0,2)
+        (tw,th),_=cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,ks,2)
+        _hud_text(canvas,label,(x1+(x2-x1-tw)//2,y1+(y2-y1+th)//2),ks,color,2)
+    return canvas
+
+def wheel_canvas(hover):
+    import numpy as np
+    size=min(W,H)*2//3
+    canvas=np.zeros((size,size,3),dtype='uint8'); canvas[:]=(18,12,6)
+    draw_wheel(canvas,hover)
+    return canvas
 
 # --------------------------------------------------------------------------
 # Voice commands: search / websites / apps / typing / keys / system
@@ -1007,6 +1087,8 @@ def end_voice():
 
 
 WIN = 'Gesture Cursor - q quit'
+WIN_KB = 'Gesture Keyboard'
+WIN_WHEEL = 'Gesture HUD'
 W, H = pyautogui.size()
 
 def fill_crop_box(w, h, target_w, target_h):
@@ -1032,6 +1114,88 @@ def set_fullscreen(on):
         cv2.resizeWindow(WIN,1280,720)
     print('fullscreen' if on else 'windowed (F11 = fullscreen)')
 
+
+# --- always-on-top / minimize (Windows; no-op elsewhere) -----------------
+def _win32_hwnd(title):
+    if sys.platform != 'win32':
+        return None
+    try:
+        import ctypes
+        return ctypes.windll.user32.FindWindowW(None, title) or None
+    except Exception:
+        return None
+
+def make_topmost(title):
+    """Pin a window in front of all others (panel + keyboard + wheel)."""
+    hwnd = _win32_hwnd(title)
+    if hwnd:
+        try:
+            import ctypes
+            # HWND_TOPMOST=-1, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE
+            ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
+
+def set_window_minimized(title, minimized):
+    hwnd = _win32_hwnd(title)
+    if hwnd:
+        try:
+            import ctypes
+            ctypes.windll.user32.ShowWindow(hwnd, 6 if minimized else 9)  # MINIMIZE / RESTORE
+        except Exception:
+            pass
+
+def enter_panel_mode():
+    """After calibration: camera hidden, main window becomes the small
+    top-right always-on-top panel so the laptop is usable."""
+    global fullscreen, panel_minimized
+    fullscreen = False
+    panel_minimized = False
+    pw, ph, px, py, _ = panel_geometry(W)
+    if panel_collapsed:
+        ph = 52
+    cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN, pw, ph)
+    cv2.moveWindow(WIN, px, py)
+    make_topmost(WIN)
+    print('Panel mode: camera hidden, panel top-right (m=minimize, c=collapse)')
+
+def enter_boot_mode():
+    global fullscreen, calibration_done
+    calibration_done = False
+    cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    fullscreen = True
+
+def draw_panel(states, now, hover_label=None):
+    """Render ONLY the panel (no camera): header with collapse/minimize
+    buttons + systems grid. Returns canvas."""
+    import numpy as np
+    pw, ph, px, py, header = panel_geometry(W)
+    if panel_collapsed:
+        canvas = np.zeros((52, pw, 3), dtype='uint8'); canvas[:] = (28, 16, 6)
+        _neon_rect(canvas, 2, 2, pw-3, 49, NEON_SKY, 2, glow=1)
+        _neon_text(canvas, 'GESTURE', (14, 34), 0.7, NEON_SKY, 2)
+        _neon_text(canvas, '[ + ]', (pw-150, 34), 0.7, NEON_SKY, 2)
+        _neon_text(canvas, '[ _ ]', (pw-80, 34), 0.7, HUD_GOLD, 2)
+        return canvas
+    canvas = np.zeros((ph, pw, 3), dtype='uint8'); canvas[:] = (28, 16, 6)
+    _neon_text(canvas, 'GESTURE', (14, 32), 0.7, NEON_SKY, 2)
+    _neon_text(canvas, '[ - ]', (pw-150, 32), 0.7, NEON_SKY, 2)
+    _neon_text(canvas, '[ _ ]', (pw-80, 32), 0.7, HUD_GOLD, 2)
+    draw_systems_grid(canvas, states, now, hover_label=hover_label, ox=8, oy=header)
+    return canvas
+
+def panel_button_at(x, y):
+    """'collapse' / 'minimize' / None for header button clicks."""
+    pw, ph, px, py, header = panel_geometry(W)
+    if y > (52 if panel_collapsed else header):
+        return None
+    if pw-160 <= x <= pw-95:
+        return 'collapse'
+    if pw-90 <= x <= pw-15:
+        return 'minimize'
+    return None
+
 def _on_mouse(event, x, y, flags, param):
     """Real mouse: track hover, queue tile clicks for the main loop."""
     global mouse_pos
@@ -1043,6 +1207,7 @@ def handle_tile_click(label):
     """Direct on/off from clicking a systems-grid tile."""
     global enabled, keyboard_open, scroll_enabled, wheel_open
     global cursor_enabled, click_enabled, unlocked, hello_started
+    global calibrating_until, calibration_done, panel_collapsed, panel_minimized
     if label=='CURSOR':
         cursor_enabled=not cursor_enabled
     elif label=='CLICK':
@@ -1063,6 +1228,7 @@ def handle_tile_click(label):
     elif label=='HELLO':
         if unlocked:
             unlocked=False; hello_started=False  # lock again
+            calibrating_until=0.0; enter_boot_mode()
         elif '...' not in hello_status:
             hello_started=False; start_hello_unlock()
     elif label=='WHEEL':
@@ -1070,13 +1236,35 @@ def handle_tile_click(label):
     print('tile click:',label)
 
 def process_tile_clicks(fw, fh, labels):
+    global panel_collapsed, panel_minimized
     while pending_tile_clicks:
         x,y=pending_tile_clicks.pop(0)
-        label=grid_tile_at(x,y,fw,fh,labels)
+        if calibration_done:  # panel mode: header buttons + panel grid
+            btn=panel_button_at(x,y)
+            if btn=='collapse':
+                panel_collapsed=not panel_collapsed
+                enter_panel_mode(); print('panel','collapsed' if panel_collapsed else 'expanded')
+                continue
+            if btn=='minimize':
+                panel_minimized=True
+                set_window_minimized(WIN,True)
+                print('panel minimized - gestures still running, click taskbar icon to restore')
+                continue
+            if panel_collapsed:
+                continue
+            pw,ph,px,py,header=panel_geometry(W)
+            label=grid_tile_at(x,y,pw,ph,labels,ox=8,oy=header)
+        else:
+            label=grid_tile_at(x,y,fw,fh,labels)
         if label:
             handle_tile_click(label)
 
 def hover_tile(fw, fh, labels):
+    if calibration_done and not panel_collapsed:
+        pw,ph,px,py,header=panel_geometry(W)
+        return grid_tile_at(mouse_pos[0],mouse_pos[1],pw,ph,labels,ox=8,oy=header)
+    if calibration_done:
+        return None
     return grid_tile_at(mouse_pos[0],mouse_pos[1],fw,fh,labels)
 
 def read_key():
@@ -1175,29 +1363,45 @@ while True:
         False, unlocked, wheel_open, cursor_enabled, click_enabled)]
     process_tile_clicks(fw, fh, tile_labels)
 
-    # --- v14 fingerprint gesture-unlock boot -----------------------------
-    if not unlocked:
-        inside = False
-        if cursor_lm is not None:
-            inside = math.hypot(cursor_lm[8].x-0.5, cursor_lm[8].y-0.55) < 0.18
-        unlock_progress, done = unlock_tracker.update(inside, now)
-        draw_boot(frame, unlock_progress)
-        draw_systems_grid(frame, system_states(
-            enabled, cursor_lm is not None, False, False, keyboard_open,
-            scroll_enabled, False, unlocked, wheel_open,
-            cursor_enabled, click_enabled), now,
-            hover_label=hover_tile(fw, fh, tile_labels))
-        if done:
-            unlocked = True; print('UNLOCKED - welcome boss')
-        cv2.imshow(WIN, frame)
-        start_hello_unlock()  # after window exists, so prompt can attach to it
-        key, f11 = read_key()
-        if f11: set_fullscreen(not fullscreen)
-        if key == ord('q'): break
-        if key == ord('u'): unlocked = True
-        if key == ord('f') and '...' not in hello_status:  # retry Hello
-            hello_started = False; start_hello_unlock()
-        continue
+    # --- boot: fingerprint unlock, then 3s calibration, camera hides ---
+    if not unlocked or not calibration_done:
+        if unlocked and calibrating_until == 0.0:
+            calibrating_until = now + 3.0
+            print('Unlocked - 3s hand calibration, then camera hides')
+        if unlocked:
+            remaining = calibrating_until - now
+            if remaining <= 0:
+                calibration_done = True
+                enter_panel_mode()
+            else:
+                draw_calibration(frame, remaining, cursor_lm is not None or click_lm is not None)
+                cv2.imshow(WIN, frame)
+                key, f11 = read_key()
+                if key == ord('q'): break
+                continue
+        else:
+            inside = False
+            if cursor_lm is not None:
+                inside = math.hypot(cursor_lm[8].x-0.5, cursor_lm[8].y-0.55) < 0.18
+            unlock_progress, done = unlock_tracker.update(inside, now)
+            draw_boot(frame, unlock_progress)
+            draw_systems_grid(frame, system_states(
+                enabled, cursor_lm is not None, False, False, keyboard_open,
+                scroll_enabled, False, unlocked, wheel_open,
+                cursor_enabled, click_enabled), now,
+                hover_label=hover_tile(fw, fh, tile_labels))
+            if done:
+                unlocked = True; print('UNLOCKED - welcome boss')
+            cv2.imshow(WIN, frame)
+            start_hello_unlock()  # after window exists, so prompt can attach
+            key, f11 = read_key()
+            if f11: set_fullscreen(not fullscreen)
+            if key == ord('q'): break
+            if key == ord('u'): unlocked = True
+            if key == ord('f') and '...' not in hello_status:
+                hello_started = False; start_hello_unlock()
+            continue
+
 
     # --- HUD wheel: peace sign opens it and it STAYS OPEN ----------------
     # No timeout, no close on gesture release. It closes only when you
@@ -1336,25 +1540,49 @@ while True:
         pyautogui.mouseUp()            # right hand opened = release
         print('CLICK up')
 
-    if wheel_open: draw_wheel(frame, hover_sector)
-    if keyboard_open: draw_keyboard(frame, hover_key)
-    draw_systems_grid(frame, system_states(
+    # --- render: panel only, camera NOT shown; kb/wheel topmost windows --
+    states = system_states(
         enabled, cursor_live, click.down,
         listening or voice_busy or mic_gesture_active or mic_ctrl.active,
         keyboard_open, scroll_enabled,
         scroll_enabled and pinch_active and enabled
         and not wheel_open and not keyboard_open,
-        unlocked, wheel_open, cursor_enabled, click_enabled), now,
-        hover_label=hover_tile(fw, fh, tile_labels))
-    cv2.imshow(WIN, frame)
+        unlocked, wheel_open, cursor_enabled, click_enabled)
+    cv2.imshow(WIN, draw_panel(states, now, hover_label=hover_tile(fw, fh, tile_labels)))
+    if keyboard_open:
+        if not kb_window_open:
+            cv2.namedWindow(WIN_KB, cv2.WINDOW_NORMAL)
+            cv2.moveWindow(WIN_KB, 0, int(H*0.48))
+            kb_window_open = True
+        cv2.imshow(WIN_KB, keyboard_canvas(hover_key))
+    elif kb_window_open:
+        cv2.destroyWindow(WIN_KB); kb_window_open = False
+    if wheel_open:
+        if not wheel_window_open:
+            cv2.namedWindow(WIN_WHEEL, cv2.WINDOW_NORMAL)
+            size = min(W,H)*2//3
+            cv2.moveWindow(WIN_WHEEL, (W-size)//2, (H-size)//2)
+            wheel_window_open = True
+        cv2.imshow(WIN_WHEEL, wheel_canvas(hover_sector))
+    elif wheel_window_open:
+        cv2.destroyWindow(WIN_WHEEL); wheel_window_open = False
+    if now - _last_topmost > 1.0:  # keep panel/kb/wheel in front of all
+        _last_topmost = now
+        make_topmost(WIN)
+        if kb_window_open: make_topmost(WIN_KB)
+        if wheel_window_open: make_topmost(WIN_WHEEL)
     key, f11 = read_key()
-    if f11: set_fullscreen(not fullscreen)
     if key == ord('q'): break
     if key == 27:  # Esc closes wheel/keyboard, never quits
         if wheel_open: wheel_open = False
         elif keyboard_open: keyboard_open = False
     if key == ord('h'): wheel_open = not wheel_open
     if key == ord('k'): keyboard_open = not keyboard_open
+    if key == ord('c'):
+        panel_collapsed = not panel_collapsed; enter_panel_mode()
+    if key == ord('m'):
+        panel_minimized = not panel_minimized
+        set_window_minimized(WIN, panel_minimized)
     if key == ord('o'):
         enabled = not enabled
         if not enabled: mic_ctrl.cancel(); end_voice()

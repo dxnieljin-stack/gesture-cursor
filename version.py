@@ -1,2 +1,2 @@
-VERSION = "14.0.6"
+VERSION = "14.1.0"
 APP_NAME = "GestureCursor"
