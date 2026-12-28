@@ -1,5 +1,20 @@
 # Changelog
 
+## 14.2.1 — Dec 28, 2026
+- FIX: clicking KEYBOARD or WHEEL flipped the tile to OPEN but the
+  holographic overlay never popped up. Root causes: Win32 exstyle
+  (WS_EX_LAYERED/TRANSPARENT) was applied while the overlay window was
+  still withdrawn, before Tk mapped it and set its colour-key, leaving
+  it mapped-but-invisible; changing exstyle also dropped the layered
+  colour-key attributes, and ctypes calls had no 64-bit prototypes
+  (HWND/LONG_PTR truncation). Overlay also stayed hidden if clicked on
+  the boot screen before unlock/calibration finished.
+- Now: overlay draws, deiconifies/lifts, re-asserts geometry/topmost/
+  colour-key after mapping, then applies exstyle with
+  SetLayeredWindowAttributes + FRAMECHANGED|SHOWWINDOW; visibility
+  desync self-heals every frame; KEYBOARD/WHEEL/`k`/`h` work on the
+  boot screen too. Clicking KEYBOARD pops the neon keyboard up at the
+  bottom, WHEEL pops the HUD up centre-screen, stuck until turned off.
 ## 14.2.0 — Dec 28, 2026
 - HUD + keyboard are now a transparent holographic overlay layered on
   the screen itself, NOT separate windows: one fullscreen colour-key

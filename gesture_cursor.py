@@ -1305,31 +1305,59 @@ class HolographicOverlay:
         self.visible = False
         self._signature = None
         self._click_through = None
-        self._apply_exstyle(click_through=True)
+        self._last_raise = 0.0
+        # NOTE (v14.2.1 fix): do NOT touch Win32 exstyle here. Applying
+        # WS_EX_LAYERED/TRANSPARENT while the window is still withdrawn
+        # (before Tk maps it and sets its colour-key) left the overlay
+        # mapped-but-invisible on Windows: KEYBOARD/WHEEL tiles flipped
+        # to OPEN but nothing popped up. Exstyle is applied in update(),
+        # after deiconify + draw, every time the overlay shows.
 
     # -- Win32 window styles -------------------------------------------
+    def _user32(self):
+        """user32 with 64-bit-safe prototypes. Without argtypes/restype
+        ctypes truncates HWND/LONG_PTR to 32-bit ints, which can corrupt
+        the exstyle (e.g. clear WS_EX_LAYERED) on 64-bit Windows."""
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int,
+                                             ctypes.c_ssize_t]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
+        user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int,
+                                        wintypes.UINT]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        return user32
+
     def _hwnd(self):
         if sys.platform != 'win32':
             return None
         try:
-            import ctypes
             # Tk winfo_id is the child; GA_ROOT=2 gives the top window
-            return ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
+            return self._user32().GetAncestor(self.win.winfo_id(), 2)
         except Exception:
             return None
 
-    def _apply_exstyle(self, click_through):
+    def _apply_exstyle(self, click_through, force=False):
         """WS_EX_LAYERED|TOOLWINDOW|NOACTIVATE always; WS_EX_TRANSPARENT
-        (click-through) only when cursor is not over a key/HUD sector."""
-        if click_through == self._click_through:
+        (click-through) only when cursor is not over a key/HUD sector.
+        Only call while the window is mapped/visible."""
+        if click_through == self._click_through and not force:
             return
-        self._click_through = click_through
         hwnd = self._hwnd()
         if not hwnd:
-            return
+            return                     # don't cache: retry once mapped
         try:
-            import ctypes
-            user32 = ctypes.windll.user32
+            user32 = self._user32()
             GWL_EXSTYLE = -20
             style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
             style |= 0x00080000 | 0x00000080 | 0x08000000  # LAYERED|TOOLWINDOW|NOACTIVATE
@@ -1338,8 +1366,16 @@ class HolographicOverlay:
             else:
                 style &= ~0x00000020
             user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
-            # HWND_TOPMOST, NOMOVE|NOSIZE|NOACTIVATE
-            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)
+            # Changing exstyle on a layered window drops its layered
+            # attributes until they are set again - without this the
+            # window stays invisible. Re-assert Tk's colour-key
+            # (#010203 -> COLORREF 0x00030201, LWA_COLORKEY=0x1).
+            user32.SetLayeredWindowAttributes(hwnd, 0x00030201, 0, 0x1)
+            # HWND_TOPMOST, NOMOVE|NOSIZE|NOACTIVATE|FRAMECHANGED|SHOWWINDOW
+            # (FRAMECHANGED is required after SetWindowLongPtrW, SHOWWINDOW
+            # guarantees the overlay actually appears.)
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0073)
+            self._click_through = click_through
         except Exception:
             pass
 
@@ -1428,6 +1464,28 @@ class HolographicOverlay:
             self.win.withdraw()
             self.visible = False
             self._signature = None
+            self._click_through = None   # re-apply exstyle on next show
+
+    def _show(self):
+        """Map the overlay and make sure Windows actually displays it:
+        draw happens in update() first, then deiconify/lift, re-assert
+        geometry + topmost + colour-key AFTER mapping (Tk only honours
+        -transparentcolor once the window exists on screen), then apply
+        Win32 exstyle on the mapped window."""
+        self.win.geometry('{}x{}+0+0'.format(self.w, self.h))
+        self.win.deiconify()
+        self.win.lift()
+        self.win.attributes('-topmost', True)
+        try:
+            self.win.attributes('-transparentcolor', OVERLAY_KEY)
+        except tk.TclError:
+            pass
+        self.win.update_idletasks()
+        self.visible = True
+        self._click_through = None       # force exstyle apply post-map
+        self._last_raise = time.time()
+        print('holographic overlay: SHOW',
+              'keyboard' if keyboard_open else 'HUD wheel')
 
     def update(self, hover_sector, hover_key):
         """Show/redraw only on state change; click-through follows cursor."""
@@ -1435,11 +1493,6 @@ class HolographicOverlay:
             self.hide()
             self.root.update()
             return
-        if not self.visible:
-            self.win.deiconify()
-            self.win.attributes('-topmost', True)
-            self.visible = True
-            self._signature = None
         signature = (wheel_open, keyboard_open, hover_sector, hover_key,
                      enabled, scroll_enabled, kb_shift, kb_caps,
                      tuple(sorted(kb_modifiers)))
@@ -1450,6 +1503,19 @@ class HolographicOverlay:
                 self._draw_keyboard(hover_key)
             if wheel_open:
                 self._draw_hud(hover_sector)
+        # Show if we think it's hidden OR Windows/Tk says it isn't mapped
+        # (state desync was another way clicks flipped OPEN with no popup).
+        try:
+            mapped = self.win.winfo_viewable() and self.win.state() == 'normal'
+        except Exception:
+            mapped = self.visible
+        if not self.visible or not mapped:
+            self._show()
+        elif time.time() - self._last_raise > 0.5:
+            # Keep it stuck in front of all windows until turned off.
+            self._last_raise = time.time()
+            self.win.lift()
+            self.win.attributes('-topmost', True)
         try:
             mx, my = pyautogui.position()
         except Exception:
@@ -1504,7 +1570,8 @@ def handle_tile_click(label):
     elif label=='WHEEL':
         wheel_open=not wheel_open
         if wheel_open: keyboard_open=False
-    print('tile click:',label)
+    print('tile click:',label,'keyboard_open=',keyboard_open,
+          'wheel_open=',wheel_open)
 
 def process_tile_clicks(fw, fh, labels):
     global panel_collapsed, panel_minimized
@@ -1637,7 +1704,10 @@ while True:
 
     # --- boot: fingerprint unlock, then 3s calibration, camera hides ---
     if not unlocked or not calibration_done:
-        overlay.hide()
+        # v14.2.1: overlay must pop up whenever KEYBOARD/WHEEL is clicked,
+        # including on the boot screen - hiding it here flipped the tile
+        # to OPEN with nothing on screen until after unlock+calibration.
+        overlay.update(None, None)
         if unlocked and calibrating_until == 0.0:
             calibrating_until = now + 3.0
             print('Unlocked - 3s hand calibration, then camera hides')
@@ -1651,6 +1721,14 @@ while True:
                 cv2.imshow(WIN, frame)
                 key, f11 = read_key()
                 if key == ord('q'): break
+                if key == 27:
+                    wheel_open = False; keyboard_open = False
+                if key == ord('h'):
+                    wheel_open = not wheel_open
+                    if wheel_open: keyboard_open = False
+                if key == ord('k'):
+                    keyboard_open = not keyboard_open
+                    if keyboard_open: wheel_open = False
                 continue
         else:
             inside = False
@@ -1673,6 +1751,14 @@ while True:
             if key == ord('u'): unlocked = True
             if key == ord('f') and '...' not in hello_status:
                 hello_started = False; start_hello_unlock()
+            if key == 27:
+                wheel_open = False; keyboard_open = False
+            if key == ord('h'):
+                wheel_open = not wheel_open
+                if wheel_open: keyboard_open = False
+            if key == ord('k'):
+                keyboard_open = not keyboard_open
+                if keyboard_open: wheel_open = False
             continue
 
 
