@@ -1,5 +1,24 @@
 # Changelog
 
+## 14.2.0 — Dec 28, 2026
+- HUD + keyboard are now a transparent holographic overlay layered on
+  the screen itself, NOT separate windows: one fullscreen colour-key
+  transparent layer, always on top until turned off, click-through to
+  the app underneath except over keys / HUD sectors (Win32
+  WS_EX_TRANSPARENT toggled by cursor position, WS_EX_NOACTIVATE so
+  focus stays on your app).
+- HUD wheel dead centre of the screen with neon corner brackets.
+- Full keyboard at the bottom like the reference layout, neon blue:
+  esc/F1-F12 row, numbers + delete, tab/QWERTY, caps/enter, shift row,
+  ctrl/fn/win/alt/space/arrows (up/down stacked), corner brackets.
+  Shift (one-shot) + caps + sticky ctrl/alt/win work; hover + fist/
+  pinch tap types, real mouse click works too. x key / Esc / tile
+  closes it.
+- HUD and keyboard are mutually exclusive overlay modes (opening one
+  closes the other) so they never overlap.
+- v14.1.0 kept: collapsible top-right panel stuck on screen, minimize,
+  camera only at unlock + 3s calibration, clean non-overlapping UI.
+
 ## 14.1.0 — Dec 28, 2026
 - Clean UI, overlap bugs fixed (D's screenshot): neon text was drawn in
   4 thick passes so letters ghosted/doubled; now one soft halo + core.

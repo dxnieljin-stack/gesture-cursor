@@ -27,8 +27,10 @@ panel_collapsed = False  # top-right panel collapsed to a thin bar
 panel_minimized = False  # panel window minimized (gestures keep running)
 calibrating_until = 0.0  # 3s hand calibration after unlock, then camera hides
 calibration_done = False
-kb_window_open = False   # separate always-on-top keyboard window exists
-wheel_window_open = False
+kb_shift = False         # one-shot shift on the holographic keyboard
+kb_caps = False
+kb_modifiers = set()     # sticky ctrl/alt/win from holographic keyboard
+overlay = None           # single transparent holographic overlay (HUD+kb)
 _last_topmost = 0.0
 mouse_pos = (-1, -1)     # real mouse position in display coords (hover)
 pending_tile_clicks = [] # (x,y) real mouse clicks queued by OpenCV callback
@@ -164,8 +166,98 @@ PINCH_OFF_RATIO = 0.50
 SCROLL_PIXELS_PER_TICK = 0.012  # frame-height fraction per scroll tick
 UNLOCK_HOLD_TIME = 1.5
 WHEEL_SECTORS = ['ON/OFF', 'KEYBOARD', 'SCROLL', 'MIC', 'SHOT', 'VOLUME', 'CLOSE']
-KEYBOARD_ROWS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM']
-KEYBOARD_SPECIALS = ['SPACE', 'BACK', 'ENTER', 'CLOSE']
+# Full holographic keyboard (reference layout): esc/F-row, numbers,
+# QWERTY, caps row, shift row, ctrl/fn/win/alt/space/arrows.
+# Each row sums to 15 units wide. (label, width_units)
+KEYBOARD_LAYOUT = [
+    [('esc',2),('f1',1),('f2',1),('f3',1),('f4',1),('f5',1),('f6',1),
+     ('f7',1),('f8',1),('f9',1),('f10',1),('f11',1),('f12',1),('close',1)],
+    [('`',1),('1',1),('2',1),('3',1),('4',1),('5',1),('6',1),('7',1),
+     ('8',1),('9',1),('0',1),('-',1),('=',1),('delete',2)],
+    [('tab',1.5),('q',1),('w',1),('e',1),('r',1),('t',1),('y',1),('u',1),
+     ('i',1),('o',1),('p',1),('[',1),(']',1),('\\',1.5)],
+    [('caps',1.75),('a',1),('s',1),('d',1),('f',1),('g',1),('h',1),('j',1),
+     ('k',1),('l',1),(';',1),("'",1),('enter',2.25)],
+    [('shift',2.25),('z',1),('x',1),('c',1),('v',1),('b',1),('n',1),('m',1),
+     (',',1),('.',1),('/',1),('shift',2.75)],
+    [('ctrl',1.25),('fn',1),('win',1.25),('alt',1.25),('space',5.25),
+     ('alt',1),('ctrl',1),('left',1),('updown',1),('right',1)],
+]
+KEYBOARD_SHIFTED = {'`':'~','1':'!','2':'@','3':'#','4':'$','5':'%',
+                    '6':'^','7':'&','8':'*','9':'(','0':')','-':'_',
+                    '=':'+','[':'{',']':'}','\\':'|',';':':',"'":'"',
+                    ',':'<','.':'>','/':'?'}
+
+def keyboard_geometry(w, h):
+    """Holographic keyboard placement: (x1,y1,x2,y2,unit,row_h).
+    Centred, anchored to the bottom of the screen."""
+    kb_w = min(int(w*0.74), 1240)
+    unit = kb_w/15.0
+    row_h = unit*0.92
+    kb_h = row_h*5 + row_h*0.72          # F-row is shorter
+    x1 = (w-kb_w)//2
+    y2 = h-38
+    return x1, int(y2-kb_h), x1+kb_w, y2, unit, row_h
+
+def keyboard_rects(w, h):
+    """[(label,x1,y1,x2,y2)] in screen coords for the full keyboard.
+    'updown' splits into stacked up/down half-keys."""
+    x1, y1, x2, y2, unit, row_h = keyboard_geometry(w, h)
+    rects = []
+    y = y1
+    for ri, row in enumerate(KEYBOARD_LAYOUT):
+        rh = row_h*0.72 if ri == 0 else row_h
+        x = x1
+        for label, units in row:
+            kw = unit*units
+            if label == 'updown':
+                rects.append(('up', x+3, y+3, x+kw-3, y+rh/2-2))
+                rects.append(('down', x+3, y+rh/2+2, x+kw-3, y+rh-3))
+            else:
+                rects.append((label, x+3, y+3, x+kw-3, y+rh-3))
+            x += kw
+        y += rh
+    return rects
+
+def keyboard_key_at(x, y, w, h):
+    for label, x1, y1, x2, y2 in keyboard_rects(w, h):
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            return label
+    return None
+
+def keyboard_output(label, shift=False, caps=False):
+    """Pure key mapping: ('char',c) | ('key',pyautogui_name) |
+    ('toggle',name) | ('close',None)."""
+    if label == 'close':
+        return ('close', None)
+    if label in ('shift', 'caps', 'ctrl', 'alt', 'win', 'fn'):
+        return ('toggle', label)
+    if label == 'delete':
+        return ('key', 'backspace')
+    if label in ('esc', 'tab', 'enter', 'space', 'left', 'right',
+                 'up', 'down') or (len(label) > 1 and label[0] == 'f'
+                                    and label[1:].isdigit()):
+        return ('key', label)
+    if len(label) == 1 and label.isalpha():
+        return ('char', label.upper() if (shift ^ caps) else label)
+    if shift and label in KEYBOARD_SHIFTED:
+        return ('char', KEYBOARD_SHIFTED[label])
+    return ('char', label)
+
+def hud_geometry(w, h):
+    """HUD wheel placement: (cx, cy, radius) - dead centre of screen."""
+    return w//2, h//2, int(min(w, h)*0.30)
+
+def overlay_point_interactive(x, y, w, h, wheel_open, keyboard_open):
+    """True where the overlay must catch clicks (keys / HUD sectors);
+    everywhere else it is click-through to the app underneath."""
+    if keyboard_open and keyboard_key_at(x, y, w, h):
+        return True
+    if wheel_open:
+        cx, cy, r = hud_geometry(w, h)
+        if math.hypot(x-cx, y-cy) <= r:
+            return True
+    return False
 
 def pinch_ratio(lm):
     scale = _dist(lm[0], lm[9]) or 1e-6
@@ -308,23 +400,6 @@ class UnlockTracker:
         if self.since is None: self.since=now
         prog=min(1.0,(now-self.since)/self.hold)
         return prog, prog>=1.0
-
-def keyboard_rects(w,h):
-    """Return [(label,x1,y1,x2,y2)] for air keyboard overlay (bottom)."""
-    rects=[]; top=int(h*0.52); row_h=int(h*0.095)
-    for ri,row in enumerate(KEYBOARD_ROWS):
-        kw=w//max(len(row),10); x0=(w-kw*len(row))//2
-        for ci,ch in enumerate(row):
-            rects.append((ch,x0+ci*kw,top+ri*row_h,x0+(ci+1)*kw-4,top+(ri+1)*row_h-4))
-    y=top+4*row_h; widths=[0.42,0.18,0.18,0.18]; x=int(w*0.02)
-    for label,frac in zip(KEYBOARD_SPECIALS,widths):
-        kw=int(w*frac); rects.append((label,x,y,x+kw-4,y+row_h-4)); x+=kw
-    return rects
-
-def keyboard_key_at(x,y,w,h):
-    for label,x1,y1,x2,y2 in keyboard_rects(w,h):
-        if x1<=x<=x2 and y1<=y<=y2: return label
-    return None
 
 HUD_CYAN=(255,220,0); HUD_GOLD=(0,200,255); HUD_DARK=(20,10,5)
 def _hud_text(frame,text,pos,scale=0.8,color=HUD_CYAN,thick=2):
@@ -680,60 +755,6 @@ def draw_calibration(frame, remaining, hand_seen):
             else 'Show your hand to the camera',cy+190,0.8,NEON_SKY,2)
     centred('Camera hides when this finishes',cy+235,0.7,NEON_SKY,1)
 
-def draw_wheel(frame, hover):
-    h,w=frame.shape[:2]; cx,cy=w//2,h//2; R=min(w,h)//3
-    overlay=frame.copy(); cv2.circle(overlay,(cx,cy),R,(15,10,0),-1)
-    cv2.addWeighted(overlay,0.75,frame,0.25,0,frame)
-    n=len(WHEEL_SECTORS)
-    for i,label in enumerate(WHEEL_SECTORS):
-        a1=-90+i*360/n; a2=-90+(i+1)*360/n
-        color=HUD_GOLD if i==hover else HUD_CYAN
-        cv2.ellipse(frame,(cx,cy),(R,R),0,a1,a2,color,5 if i==hover else 2,cv2.LINE_AA)
-        mid=math.radians((a1+a2)/2); tx=int(cx+math.cos(mid)*R*0.72); ty=int(cy+math.sin(mid)*R*0.72)
-        shown=label
-        if label=='ON/OFF': shown='ON' if enabled else 'OFF'
-        if label=='SCROLL': shown='SCROLL ON' if scroll_enabled else 'SCROLL OFF'
-        _hud_text(frame,shown,(tx-55,ty),0.55,color,2)
-    _hud_text(frame,'HUD',(cx-30,cy-10),0.9,HUD_GOLD,2)
-    _hud_text(frame,'point + fist/pinch = select',(cx-150,cy+25),0.55,HUD_CYAN,1)
-    _hud_text(frame,'peace again / Esc = close',(cx-125,cy+50),0.55,HUD_CYAN,1)
-
-def draw_keyboard(frame, hover):
-    h,w=frame.shape[:2]
-    overlay=frame.copy(); cv2.rectangle(overlay,(0,int(h*0.48)),(w,h),(15,10,0),-1)
-    cv2.addWeighted(overlay,0.78,frame,0.22,0,frame)
-    _hud_text(frame,'AIR KEYBOARD - hover + fist/pinch tap',(30,int(h*0.51)),0.65,HUD_GOLD,2)
-    for label,x1,y1,x2,y2 in keyboard_rects(w,h):
-        color=HUD_GOLD if label==hover else HUD_CYAN
-        cv2.rectangle(frame,(x1,y1),(x2,y2),color,3 if label==hover else 1)
-        _hud_text(frame,label,(x1+8,y2-12),0.7,color,2)
-
-def keyboard_canvas(hover):
-    """Keyboard-only canvas for its always-on-top window (bottom of screen)."""
-    import numpy as np
-    kw, kh = W, int(H*0.52)
-    canvas=np.zeros((kh,kw,3),dtype='uint8'); canvas[:]=(18,12,6)
-    _neon_rect(canvas,2,2,kw-3,kh-3,NEON_SKY,2,glow=1)
-    _neon_text(canvas,'KEYBOARD - hover + fist/pinch tap, Esc closes',
-               (24,36),fit_scale('KEYBOARD - hover + fist/pinch tap, Esc closes',kw-48,0.7,2),HUD_GOLD,2)
-    # reuse keyboard_rects on a virtual full-height frame, shifted up
-    for label,x1,y1,x2,y2 in keyboard_rects(kw,H):
-        y1-=int(H*0.48); y2-=int(H*0.48)
-        if y2<44: continue
-        color=HUD_GOLD if label==hover else HUD_CYAN
-        cv2.rectangle(canvas,(x1,y1),(x2,y2),color,3 if label==hover else 1)
-        ks=fit_scale(label,x2-x1-20,1.0,2)
-        (tw,th),_=cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,ks,2)
-        _hud_text(canvas,label,(x1+(x2-x1-tw)//2,y1+(y2-y1+th)//2),ks,color,2)
-    return canvas
-
-def wheel_canvas(hover):
-    import numpy as np
-    size=min(W,H)*2//3
-    canvas=np.zeros((size,size,3),dtype='uint8'); canvas[:]=(18,12,6)
-    draw_wheel(canvas,hover)
-    return canvas
-
 # --------------------------------------------------------------------------
 # Voice commands: search / websites / apps / typing / keys / system
 # --------------------------------------------------------------------------
@@ -1087,8 +1108,6 @@ def end_voice():
 
 
 WIN = 'Gesture Cursor - q quit'
-WIN_KB = 'Gesture Keyboard'
-WIN_WHEEL = 'Gesture HUD'
 W, H = pyautogui.size()
 
 def fill_crop_box(w, h, target_w, target_h):
@@ -1196,6 +1215,255 @@ def panel_button_at(x, y):
         return 'minimize'
     return None
 
+# --------------------------------------------------------------------------
+# Holographic overlay: HUD + keyboard layered ON the screen, no windows.
+# One fullscreen transparent Tk window: colour-key transparency makes
+# everything except the neon lines/text invisible, Win32
+# WS_EX_TRANSPARENT makes it click-through except over keys/HUD sectors
+# (toggled by cursor position), WS_EX_NOACTIVATE keeps focus on the app
+# underneath, topmost keeps it stuck in front until turned off.
+# --------------------------------------------------------------------------
+OVERLAY_KEY = '#010203'        # colour-key = fully transparent pixels
+NEON_BLUE = '#2fc4ff'
+NEON_BLUE_DIM = '#1273a8'
+NEON_BLUE_FILL = '#063a66'     # hover fill
+NEON_BLUE_ACTIVE = '#0a6ea8'
+
+def press_keyboard_key(label):
+    """Type one holographic key (gesture tap or real mouse click)."""
+    global keyboard_open, kb_shift, kb_caps
+    kind, value = keyboard_output(label, kb_shift, kb_caps)
+    if kind == 'close':
+        keyboard_open = False
+    elif kind == 'toggle':
+        if value == 'shift':
+            kb_shift = not kb_shift
+        elif value == 'caps':
+            kb_caps = not kb_caps
+        elif value in ('ctrl', 'alt', 'win'):
+            kb_modifiers.symmetric_difference_update({value})
+        # fn: visual only, no OS key
+    else:
+        mods = sorted(kb_modifiers)
+        if mods:
+            pyautogui.hotkey(*(mods + [value]))
+            kb_modifiers.clear()
+        elif kind == 'char':
+            pyautogui.typewrite(value)
+        else:
+            pyautogui.press(value)
+        kb_shift = False         # one-shot shift consumed
+    print('holographic keyboard:', label)
+
+def activate_wheel_sector(choice):
+    """Run one HUD sector (gesture select or real mouse click)."""
+    global enabled, keyboard_open, scroll_enabled, wheel_open
+    if choice == 'ON/OFF':
+        enabled = not enabled
+        if not enabled:
+            mic_ctrl.cancel(); end_voice()
+    elif choice == 'KEYBOARD':
+        keyboard_open = not keyboard_open
+    elif choice == 'SCROLL':
+        scroll_enabled = not scroll_enabled
+    elif choice == 'MIC':
+        if voice_busy:
+            mic_ctrl.cancel(); end_voice()
+        else:
+            start_voice()
+    elif choice == 'SHOT':
+        path = os.path.expanduser(
+            '~/Pictures/gesture-screenshot-{}.png'.format(
+                datetime.datetime.now().strftime('%Y%m%d-%H%M%S')))
+        pyautogui.screenshot(path); print('saved', path)
+    elif choice == 'VOLUME':
+        for _ in range(5):
+            pyautogui.press('volumeup')
+    wheel_open = False           # selecting anything closes the HUD
+    print('HUD wheel:', choice)
+
+class HolographicOverlay:
+    """Transparent fullscreen overlay: HUD centre, keyboard bottom."""
+
+    def __init__(self, width, height):
+        self.w, self.h = width, height
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.win = tk.Toplevel(self.root)
+        self.win.overrideredirect(True)          # no frame/title bar
+        self.win.geometry('{}x{}+0+0'.format(width, height))
+        self.win.attributes('-topmost', True)
+        try:
+            self.win.attributes('-transparentcolor', OVERLAY_KEY)
+        except tk.TclError:
+            self.win.attributes('-alpha', 0.92)  # non-Windows fallback
+        self.canvas = tk.Canvas(self.win, width=width, height=height,
+                                bg=OVERLAY_KEY, highlightthickness=0, bd=0)
+        self.canvas.pack(fill='both', expand=True)
+        self.canvas.bind('<Button-1>', self._on_click)
+        self.win.withdraw()
+        self.visible = False
+        self._signature = None
+        self._click_through = None
+        self._apply_exstyle(click_through=True)
+
+    # -- Win32 window styles -------------------------------------------
+    def _hwnd(self):
+        if sys.platform != 'win32':
+            return None
+        try:
+            import ctypes
+            # Tk winfo_id is the child; GA_ROOT=2 gives the top window
+            return ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
+        except Exception:
+            return None
+
+    def _apply_exstyle(self, click_through):
+        """WS_EX_LAYERED|TOOLWINDOW|NOACTIVATE always; WS_EX_TRANSPARENT
+        (click-through) only when cursor is not over a key/HUD sector."""
+        if click_through == self._click_through:
+            return
+        self._click_through = click_through
+        hwnd = self._hwnd()
+        if not hwnd:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            GWL_EXSTYLE = -20
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            style |= 0x00080000 | 0x00000080 | 0x08000000  # LAYERED|TOOLWINDOW|NOACTIVATE
+            if click_through:
+                style |= 0x00000020                        # TRANSPARENT
+            else:
+                style &= ~0x00000020
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+            # HWND_TOPMOST, NOMOVE|NOSIZE|NOACTIVATE
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
+
+    # -- drawing ---------------------------------------------------------
+    def _corner_brackets(self, x1, y1, x2, y2, arm=34, pad=16):
+        c = self.canvas
+        for cx, cy, dx, dy in [(x1-pad, y1-pad, 1, 1), (x2+pad, y1-pad, -1, 1),
+                               (x1-pad, y2+pad, 1, -1), (x2+pad, y2+pad, -1, -1)]:
+            c.create_line(cx, cy, cx+dx*arm, cy, fill=NEON_BLUE, width=3)
+            c.create_line(cx, cy, cx, cy+dy*arm, fill=NEON_BLUE, width=3)
+
+    def _draw_keyboard(self, hover):
+        c = self.canvas
+        x1, y1, x2, y2, unit, row_h = keyboard_geometry(self.w, self.h)
+        # outer frame: dim glow pass + bright core, corner brackets
+        c.create_rectangle(x1-8, y1-8, x2+8, y2+8, outline=NEON_BLUE_DIM, width=4)
+        c.create_rectangle(x1-8, y1-8, x2+8, y2+8, outline=NEON_BLUE, width=1)
+        self._corner_brackets(x1-8, y1-8, x2+8, y2+8)
+        font_size = max(11, int(unit*0.26))
+        for label, kx1, ky1, kx2, ky2 in keyboard_rects(self.w, self.h):
+            active = (label == 'shift' and kb_shift) or \
+                     (label == 'caps' and kb_caps) or \
+                     (label in kb_modifiers)
+            is_hover = (label == hover)
+            fill = NEON_BLUE_FILL if is_hover else \
+                   (NEON_BLUE_ACTIVE if active else OVERLAY_KEY)
+            c.create_rectangle(kx1, ky1, kx2, ky2, fill=fill,
+                               outline=NEON_BLUE,
+                               width=3 if (is_hover or active) else 1)
+            shown = {'close': 'x', 'left': '<', 'right': '>',
+                     'up': '^', 'down': 'v'}.get(label, label)
+            if len(shown) == 1 and shown.isalpha() and (kb_shift ^ kb_caps):
+                shown = shown.upper()
+            size = font_size if len(shown) <= 2 else max(10, int(unit*0.20))
+            c.create_text((kx1+kx2)/2, (ky1+ky2)/2, text=shown,
+                          fill='#eaf7ff' if is_hover else NEON_BLUE,
+                          font=('Segoe UI', size))
+
+    def _draw_hud(self, hover):
+        c = self.canvas
+        cx, cy, r = hud_geometry(self.w, self.h)
+        n = len(WHEEL_SECTORS)
+        for i, label in enumerate(WHEEL_SECTORS):
+            start = 90 - i*360.0/n          # Tk angles: 0=east, CCW
+            is_hover = (i == hover)
+            c.create_arc(cx-r, cy-r, cx+r, cy+r, start=start-360.0/n,
+                         extent=360.0/n,
+                         fill=NEON_BLUE_FILL if is_hover else OVERLAY_KEY,
+                         outline=NEON_BLUE, width=3 if is_hover else 1,
+                         style='pieslice')
+            mid = math.radians(start - 180.0/n)
+            tx, ty = cx+math.cos(mid)*r*0.72, cy-math.sin(mid)*r*0.72
+            shown = label
+            if label == 'ON/OFF':
+                shown = 'ON' if enabled else 'OFF'
+            if label == 'SCROLL':
+                shown = 'SCROLL ON' if scroll_enabled else 'SCROLL OFF'
+            c.create_text(tx, ty, text=shown,
+                          fill='#eaf7ff' if is_hover else NEON_BLUE,
+                          font=('Segoe UI', max(13, int(r*0.075)), 'bold'))
+        c.create_oval(cx-r*0.30, cy-r*0.30, cx+r*0.30, cy+r*0.30,
+                      fill=OVERLAY_KEY, outline=NEON_BLUE, width=2)
+        c.create_text(cx, cy-14, text='HUD', fill=NEON_BLUE,
+                      font=('Segoe UI', max(16, int(r*0.10)), 'bold'))
+        c.create_text(cx, cy+22, text='point + tap = select',
+                      fill=NEON_BLUE_DIM, font=('Segoe UI', 12))
+        self._corner_brackets(cx-r, cy-r, cx+r, cy+r, arm=44, pad=22)
+
+    # -- lifecycle -------------------------------------------------------
+    def _on_click(self, event):
+        if keyboard_open:
+            label = keyboard_key_at(event.x, event.y, self.w, self.h)
+            if label:
+                press_keyboard_key(label)
+                self._signature = None   # force redraw (shift/caps state)
+                return
+        if wheel_open:
+            idx = sector_index(event.x/self.w, event.y/self.h, 0.5, 0.5)
+            cx, cy, r = hud_geometry(self.w, self.h)
+            if idx is not None and math.hypot(event.x-cx, event.y-cy) <= r:
+                activate_wheel_sector(WHEEL_SECTORS[idx])
+                self._signature = None
+
+    def hide(self):
+        if self.visible:
+            self.win.withdraw()
+            self.visible = False
+            self._signature = None
+
+    def update(self, hover_sector, hover_key):
+        """Show/redraw only on state change; click-through follows cursor."""
+        if not (wheel_open or keyboard_open):
+            self.hide()
+            self.root.update()
+            return
+        if not self.visible:
+            self.win.deiconify()
+            self.win.attributes('-topmost', True)
+            self.visible = True
+            self._signature = None
+        signature = (wheel_open, keyboard_open, hover_sector, hover_key,
+                     enabled, scroll_enabled, kb_shift, kb_caps,
+                     tuple(sorted(kb_modifiers)))
+        if signature != self._signature:
+            self._signature = signature
+            self.canvas.delete('all')
+            if keyboard_open:
+                self._draw_keyboard(hover_key)
+            if wheel_open:
+                self._draw_hud(hover_sector)
+        try:
+            mx, my = pyautogui.position()
+        except Exception:
+            mx, my = -1, -1
+        self._apply_exstyle(click_through=not overlay_point_interactive(
+            mx, my, self.w, self.h, wheel_open, keyboard_open))
+        self.root.update()
+
+    def destroy(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
 def _on_mouse(event, x, y, flags, param):
     """Real mouse: track hover, queue tile clicks for the main loop."""
     global mouse_pos
@@ -1219,6 +1487,7 @@ def handle_tile_click(label):
             start_voice()
     elif label=='KEYBOARD':
         keyboard_open=not keyboard_open
+        if keyboard_open: wheel_open=False
     elif label=='ON/OFF':
         enabled=not enabled
         if not enabled:
@@ -1228,11 +1497,13 @@ def handle_tile_click(label):
     elif label=='HELLO':
         if unlocked:
             unlocked=False; hello_started=False  # lock again
+            keyboard_open=False; wheel_open=False
             calibrating_until=0.0; enter_boot_mode()
         elif '...' not in hello_status:
             hello_started=False; start_hello_unlock()
     elif label=='WHEEL':
         wheel_open=not wheel_open
+        if wheel_open: keyboard_open=False
     print('tile click:',label)
 
 def process_tile_clicks(fw, fh, labels):
@@ -1326,6 +1597,7 @@ cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
 cv2.setMouseCallback(WIN, _on_mouse)
 cv2.moveWindow(WIN, 0, 0)
 set_fullscreen(True)   # fully fullscreen; F11 toggles windowed
+overlay = HolographicOverlay(W, H)  # transparent HUD/keyboard layer
 
 while True:
     ok, frame = cap.read()
@@ -1365,6 +1637,7 @@ while True:
 
     # --- boot: fingerprint unlock, then 3s calibration, camera hides ---
     if not unlocked or not calibration_done:
+        overlay.hide()
         if unlocked and calibrating_until == 0.0:
             calibrating_until = now + 3.0
             print('Unlocked - 3s hand calibration, then camera hides')
@@ -1414,6 +1687,7 @@ while True:
         if peace_since is None: peace_since = now
         elif now-peace_since >= 0.5:
             wheel_open = not wheel_open
+            if wheel_open: keyboard_open = False
             peace_armed = False; peace_since = None
             print('HUD wheel', 'OPEN - point + fist/pinch to select, '
                   'peace/Esc to close' if wheel_open else 'closed')
@@ -1426,30 +1700,9 @@ while True:
         if wheel_open: hover_sector = sector_index(px, py, 0.5, 0.5)
         if keyboard_open: hover_key = keyboard_key_at(px*fw, py*fh, fw, fh)
     if wheel_open and hover_sector is not None and (fist_tap or pinch_tap_edge):
-        choice = WHEEL_SECTORS[hover_sector]
-        if choice == 'ON/OFF':
-            enabled = not enabled
-            if not enabled: mic_ctrl.cancel(); end_voice()
-        elif choice == 'KEYBOARD': keyboard_open = not keyboard_open
-        elif choice == 'SCROLL': scroll_enabled = not scroll_enabled
-        elif choice == 'MIC':
-            if voice_busy: mic_ctrl.cancel(); end_voice()
-            else: start_voice()
-        elif choice == 'SHOT':
-            path = os.path.expanduser('~/Pictures/gesture-screenshot-{}.png'.format(datetime.datetime.now().strftime('%Y%m%d-%H%M%S')))
-            pyautogui.screenshot(path); print('saved', path)
-        elif choice == 'VOLUME':
-            for _ in range(5): pyautogui.press('volumeup')
-        elif choice == 'CLOSE': pass
-        wheel_open = False  # selecting anything closes the wheel
-        print('HUD wheel:', choice)
+        activate_wheel_sector(WHEEL_SECTORS[hover_sector])
     elif keyboard_open and hover_key and (fist_tap or pinch_tap_edge):
-        if hover_key == 'CLOSE': keyboard_open=False
-        elif hover_key == 'SPACE': pyautogui.press('space')
-        elif hover_key == 'BACK': pyautogui.press('backspace')
-        elif hover_key == 'ENTER': pyautogui.press('enter')
-        else: pyautogui.typewrite(hover_key.lower())
-        print('air keyboard:', hover_key)
+        press_keyboard_key(hover_key)
 
     # --- v14 pinch scroll --------------------------------------------------
     if scroll_enabled and pinch_active and cursor_lm is not None and not wheel_open and not keyboard_open and enabled:
@@ -1549,35 +1802,23 @@ while True:
         and not wheel_open and not keyboard_open,
         unlocked, wheel_open, cursor_enabled, click_enabled)
     cv2.imshow(WIN, draw_panel(states, now, hover_label=hover_tile(fw, fh, tile_labels)))
-    if keyboard_open:
-        if not kb_window_open:
-            cv2.namedWindow(WIN_KB, cv2.WINDOW_NORMAL)
-            cv2.moveWindow(WIN_KB, 0, int(H*0.48))
-            kb_window_open = True
-        cv2.imshow(WIN_KB, keyboard_canvas(hover_key))
-    elif kb_window_open:
-        cv2.destroyWindow(WIN_KB); kb_window_open = False
-    if wheel_open:
-        if not wheel_window_open:
-            cv2.namedWindow(WIN_WHEEL, cv2.WINDOW_NORMAL)
-            size = min(W,H)*2//3
-            cv2.moveWindow(WIN_WHEEL, (W-size)//2, (H-size)//2)
-            wheel_window_open = True
-        cv2.imshow(WIN_WHEEL, wheel_canvas(hover_sector))
-    elif wheel_window_open:
-        cv2.destroyWindow(WIN_WHEEL); wheel_window_open = False
-    if now - _last_topmost > 1.0:  # keep panel/kb/wheel in front of all
+    # HUD/keyboard: transparent holographic overlay on the screen itself,
+    # not separate windows; click-through except keys/HUD sectors.
+    overlay.update(hover_sector, hover_key)
+    if now - _last_topmost > 1.0:  # keep panel in front of all windows
         _last_topmost = now
         make_topmost(WIN)
-        if kb_window_open: make_topmost(WIN_KB)
-        if wheel_window_open: make_topmost(WIN_WHEEL)
     key, f11 = read_key()
     if key == ord('q'): break
     if key == 27:  # Esc closes wheel/keyboard, never quits
         if wheel_open: wheel_open = False
         elif keyboard_open: keyboard_open = False
-    if key == ord('h'): wheel_open = not wheel_open
-    if key == ord('k'): keyboard_open = not keyboard_open
+    if key == ord('h'):
+        wheel_open = not wheel_open
+        if wheel_open: keyboard_open = False
+    if key == ord('k'):
+        keyboard_open = not keyboard_open
+        if keyboard_open: wheel_open = False
     if key == ord('c'):
         panel_collapsed = not panel_collapsed; enter_panel_mode()
     if key == ord('m'):
@@ -1591,4 +1832,5 @@ if click.down:
     pyautogui.mouseUp()
 end_voice()
 cap.release()
+overlay.destroy()
 cv2.destroyAllWindows()

@@ -2,7 +2,8 @@
 
 Left index cursor, right fist click/hold, two fists together = mic on /
 separate = off + execute, pinch scroll, air keyboard, WELCOME BOSS
-Windows Hello fingerprint unlock (+ gesture fallback), HUD command wheel (ON/OFF inside).
+Windows Hello fingerprint unlock (+ gesture fallback), HUD command wheel (ON/OFF inside) as a transparent centre-screen
+  holographic overlay (not a window).
 
 **Honest status:** packaged on Linux. The Windows exe is built by GitHub
 Actions (below) and has NOT been launch-tested on a Windows machine yet.
@@ -77,7 +78,9 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
   open — ON/OFF, KEYBOARD, SCROLL, MIC, SHOT, VOLUME, CLOSE. Point at a
   sector + right fist tap (or left pinch tap) to select (closes wheel);
   peace sign again or Esc closes without selecting.
-- Air keyboard: HUD wheel or `k`. Hover key, tap to type.
+- Holographic keyboard: HUD wheel or `k`. Full neon-blue keyboard
+  layered on the bottom of the screen (not a window), click-through
+  except keys. Hover key, tap (or mouse-click) to type; Esc/x closes.
 - Startup: Windows Hello prompt (real fingerprint scanner / face / PIN
   as enrolled in Windows) unlocks; or hold left index on the on-screen
   print ~1.5s. `f` retries Hello, `u` skips. Windows never gives the app
