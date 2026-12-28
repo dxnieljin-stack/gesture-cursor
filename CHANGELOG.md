@@ -1,5 +1,19 @@
 # Changelog
 
+## 14.3.0 — Dec 28, 2026
+- REMOVED HELLO start entirely: no fingerprint, no calibration, no boot
+  screen. App opens straight to the top-right panel + overlay. HELLO
+  tile replaced by SHOT (screenshot).
+- ANTI-LAG: threaded latest-frame capture (never blocks, never processes
+  stale frames); camera MJPG 960x540 instead of 1280x720 uncompressed
+  (USB saturation was dropping many webcams to 30fps); hand tracking on
+  a 640px-wide copy; deleted the fullscreen camera resize that ran every
+  frame even though the camera is never shown; panel redraw throttled to
+  ~12fps (instant on state change) instead of camera rate; overlay skips
+  its Tk pump while hidden; cursor moves via direct SetCursorPos.
+- Smoothing retuned for less lag: One Euro min_cutoff 1.2->2.4Hz,
+  beta 3->7, d_cutoff 1->2Hz, plus 6ms velocity lead.
+
 ## 14.2.1 — Dec 28, 2026
 - FIX: clicking KEYBOARD or WHEEL flipped the tile to OPEN but the
   holographic overlay never popped up. Root causes: Win32 exstyle

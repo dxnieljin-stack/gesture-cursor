@@ -9,24 +9,14 @@ import mediapipe as mp
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0            # no built-in delay between mouse/key actions
 enabled = True
-unlocked = False  # v14 boot screen: Windows Hello + gesture fallback
-# Windows Hello fingerprint/PIN unlock (real scanner via Windows Hello;
-# Windows never exposes raw fingerprint data to apps). Disable with
-# env GESTURECURSOR_NO_HELLO=1 or --no-hello. Gesture hold always works.
-HELLO_ENABLED = (os.environ.get('GESTURECURSOR_NO_HELLO') != '1'
-                 and '--no-hello' not in sys.argv)
-hello_status = 'Windows Hello: starting...' if HELLO_ENABLED else 'Windows Hello: off'
-hello_started = False
+# v14.3: no HELLO/fingerprint/calibration start - straight to panel.
 wheel_open = False
 keyboard_open = False
 scroll_enabled = True
 cursor_enabled = True    # CURSOR tile toggle
 click_enabled = True     # CLICK tile toggle
-fullscreen = True        # boot/calibration fullscreen; panel after unlock
 panel_collapsed = False  # top-right panel collapsed to a thin bar
 panel_minimized = False  # panel window minimized (gestures keep running)
-calibrating_until = 0.0  # 3s hand calibration after unlock, then camera hides
-calibration_done = False
 kb_shift = False         # one-shot shift on the holographic keyboard
 kb_caps = False
 kb_modifiers = set()     # sticky ctrl/alt/win from holographic keyboard
@@ -56,9 +46,11 @@ CURSOR_MARGIN_X = 0.06     # trim outer 6% left/right of frame
 CURSOR_MARGIN_Y = 0.05     # trim outer 5% top/bottom of frame
 # One Euro smoothing (see OneEuroFilter): heavy smoothing when your finger
 # is nearly still (kills jitter), almost none when it moves fast (no lag).
-CURSOR_MIN_CUTOFF = 1.2    # Hz at rest; lower = steadier, laggier
-CURSOR_BETA = 3.0          # speed response; higher = less lag when moving
-CURSOR_D_CUTOFF = 1.0      # Hz for the speed estimate itself
+CURSOR_MIN_CUTOFF = 2.4    # Hz at rest; higher = less lag (v14.3)
+CURSOR_BETA = 7.0          # speed response; higher = less lag when moving
+CURSOR_D_CUTOFF = 2.0      # Hz for speed estimate; higher = reacts sooner
+CURSOR_LEAD = 0.006        # s of velocity lead to cancel pipeline lag
+CURSOR_LEAD_MAX = 0.025    # max lead offset (normalized units)
 CURSOR_REENTRY_GAP = 0.30  # hand gone this long -> snap to finger, no drag
 
 # Click tuning (right / non-index hand): close into a fist = mouse down,
@@ -159,12 +151,11 @@ class ClickController:
 
 
 # --------------------------------------------------------------------------
-# v14: pinch scroll, air keyboard, fingerprint unlock, HUD command wheel
+# v14: pinch scroll, air keyboard, HUD command wheel
 # --------------------------------------------------------------------------
 PINCH_ON_RATIO = 0.38    # thumb-index dist / hand scale below this = pinch
 PINCH_OFF_RATIO = 0.50
 SCROLL_PIXELS_PER_TICK = 0.012  # frame-height fraction per scroll tick
-UNLOCK_HOLD_TIME = 1.5
 WHEEL_SECTORS = ['ON/OFF', 'KEYBOARD', 'SCROLL', 'MIC', 'SHOT', 'VOLUME', 'CLOSE']
 # Full holographic keyboard (reference layout): esc/F-row, numbers,
 # QWERTY, caps row, shift row, ctrl/fn/win/alt/space/arrows.
@@ -375,8 +366,12 @@ class CursorSmoother:
             self.fx.reset(nx, now); self.fy.reset(ny, now)
             self.pos=(nx*width, ny*height)
         else:
-            self.pos=(self.fx.update(nx, now)*width,
-                      self.fy.update(ny, now)*height)
+            x=self.fx.update(nx, now); y=self.fy.update(ny, now)
+            # Small velocity lead cancels camera+filter pipeline lag.
+            lx=min(max(self.fx.dx*CURSOR_LEAD,-CURSOR_LEAD_MAX),CURSOR_LEAD_MAX)
+            ly=min(max(self.fy.dx*CURSOR_LEAD,-CURSOR_LEAD_MAX),CURSOR_LEAD_MAX)
+            self.pos=(min(max(x+lx,0.0),1.0)*width,
+                      min(max(y+ly,0.0),1.0)*height)
         self.last_seen=now
         return self.pos
 
@@ -391,15 +386,6 @@ class ScrollAccumulator:
         ticks=int(self.acc/SCROLL_PIXELS_PER_TICK)
         if ticks: self.acc -= ticks*SCROLL_PIXELS_PER_TICK
         return ticks
-
-class UnlockTracker:
-    def __init__(self, hold=UNLOCK_HOLD_TIME): self.hold=hold; self.since=None
-    def update(self, inside, now):
-        if not inside:
-            self.since=None; return 0.0, False
-        if self.since is None: self.since=now
-        prog=min(1.0,(now-self.since)/self.hold)
-        return prog, prog>=1.0
 
 HUD_CYAN=(255,220,0); HUD_GOLD=(0,200,255); HUD_DARK=(20,10,5)
 def _hud_text(frame,text,pos,scale=0.8,color=HUD_CYAN,thick=2):
@@ -435,154 +421,13 @@ def _neon_rect(frame,x1,y1,x2,y2,color=NEON_SKY,thick=2,glow=2):
 
 
 # --------------------------------------------------------------------------
-# Windows Hello unlock (UserConsentVerifier)
-# --------------------------------------------------------------------------
-# Windows does NOT give apps raw fingerprint data. The OS shows its own
-# Hello prompt (fingerprint / face / PIN as enrolled) and only tells us
-# Verified or not. Desktop (unpackaged) apps must attach the prompt to a
-# window via IUserConsentVerifierInterop::RequestVerificationForWindowAsync
-# (HWND), so that is the primary path (ctypes/COM); the winrt projection
-# (winrt-Windows.Security.Credentials.UI) is used for the availability
-# check and as a fallback prompt. Any failure/unavailable/declined result
-# leaves the gesture-hold unlock working - Hello can never lock you out.
-_HELLO_RESULT = {0:'Verified',1:'DeviceNotPresent',2:'NotConfiguredForUser',
-                 3:'DisabledByPolicy',4:'DeviceBusy',5:'RetriesExhausted',
-                 6:'Canceled'}
-_HELLO_AVAIL = {0:'Available',1:'DeviceNotPresent',2:'NotConfiguredForUser',
-                3:'DisabledByPolicy'}
-
-def _hello_via_interop(hwnd, message):
-    """RequestVerificationForWindowAsync via ctypes COM. Returns result
-    int (0=Verified) or None if the interop path is unavailable."""
-    import ctypes
-    from ctypes import wintypes
-    class GUID(ctypes.Structure):
-        _fields_=[('Data1',ctypes.c_uint32),('Data2',ctypes.c_uint16),
-                  ('Data3',ctypes.c_uint16),('Data4',ctypes.c_ubyte*8)]
-        def __init__(self, text):
-            parts=text.strip('{}').split('-')
-            super().__init__(int(parts[0],16),int(parts[1],16),int(parts[2],16),
-                             (ctypes.c_ubyte*8)(*bytes.fromhex(parts[3]+parts[4])))
-    combase=ctypes.WinDLL('combase')
-    combase.RoInitialize.argtypes=[ctypes.c_int]; combase.RoInitialize.restype=ctypes.c_long
-    combase.RoUninitialize.restype=None
-    combase.WindowsCreateString.argtypes=[ctypes.c_wchar_p,ctypes.c_int,ctypes.POINTER(ctypes.c_void_p)]
-    combase.WindowsCreateString.restype=ctypes.c_long
-    combase.WindowsDeleteString.argtypes=[ctypes.c_void_p]
-    combase.RoGetActivationFactory.argtypes=[ctypes.c_void_p,ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)]
-    combase.RoGetActivationFactory.restype=ctypes.c_long
-    def slot(ptr, index, restype, argtypes):
-        vtbl=ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-        proto=ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
-        return proto(vtbl[index])
-    def release(ptr):
-        if ptr:
-            try: slot(ptr,2,ctypes.c_ulong,[])(ptr)
-            except Exception: pass
-    def check(hr, what):
-        if hr < 0: raise OSError(f'{what} failed: HRESULT 0x{hr & 0xffffffff:08x}')
-    hr=combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
-    name=text=factory=operation=info=None
-    try:
-        name=ctypes.c_void_p(); text=ctypes.c_void_p()
-        cls='Windows.Security.Credentials.UI.UserConsentVerifier'
-        check(combase.WindowsCreateString(cls,len(cls),ctypes.byref(name)),'WindowsCreateString(class)')
-        check(combase.WindowsCreateString(message,len(message),ctypes.byref(text)),'WindowsCreateString(message)')
-        factory=ctypes.c_void_p()
-        iid_interop=GUID('39E050C3-4E74-441A-8DC0-B81104DF949C')  # IUserConsentVerifierInterop
-        check(combase.RoGetActivationFactory(name,ctypes.byref(iid_interop),ctypes.byref(factory)),
-              'RoGetActivationFactory(IUserConsentVerifierInterop)')
-        operation=ctypes.c_void_p()
-        iid_op=GUID('FD596FFD-2318-558F-9DBE-D21DF43764A5')  # IAsyncOperation<UserConsentVerificationResult>
-        # IInspectable = slots 0-5, RequestVerificationForWindowAsync = 6
-        request=slot(factory,6,ctypes.c_long,[ctypes.c_void_p,ctypes.c_void_p,
-                                              ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)])
-        check(request(factory,hwnd,text,ctypes.byref(iid_op),ctypes.byref(operation)),
-              'RequestVerificationForWindowAsync')
-        info=ctypes.c_void_p()
-        iid_info=GUID('00000036-0000-0000-C000-000000000046')  # IAsyncInfo
-        qi=slot(operation,0,ctypes.c_long,[ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)])
-        check(qi(operation,ctypes.byref(iid_info),ctypes.byref(info)),'QueryInterface(IAsyncInfo)')
-        get_status=slot(info,7,ctypes.c_long,[ctypes.POINTER(ctypes.c_int)])  # IAsyncInfo.Status
-        deadline=time.time()+120
-        while time.time()<deadline:
-            status=ctypes.c_int(-1)
-            check(get_status(info,ctypes.byref(status)),'IAsyncInfo.Status')
-            if status.value!=0: break  # 0=Started, 1=Completed, 2=Canceled, 3=Error
-            time.sleep(0.1)
-        else:
-            return None
-        if status.value!=1: return 6  # canceled/error -> treat as declined, gesture fallback
-        result=ctypes.c_int(-1)
-        get_results=slot(operation,8,ctypes.c_long,[ctypes.POINTER(ctypes.c_int)])  # IAsyncOperation.GetResults
-        check(get_results(operation,ctypes.byref(result)),'GetResults')
-        return result.value
-    finally:
-        release(info); release(operation); release(factory)
-        if text: combase.WindowsDeleteString(text)
-        if name: combase.WindowsDeleteString(name)
-        if hr>=0: combase.RoUninitialize()
-
-def _hello_thread():
-    """Background: availability check, then Hello prompt. Sets unlocked
-    only on Verified; every other outcome just updates hello_status."""
-    global unlocked, hello_status
-    try:
-        import asyncio
-        from winrt.windows.security.credentials.ui import UserConsentVerifier
-        avail=asyncio.run(UserConsentVerifier.check_availability_async())
-        avail=int(getattr(avail,'value',avail))
-        print('Windows Hello availability:', _HELLO_AVAIL.get(avail,avail))
-        if avail!=0:
-            hello_status='Windows Hello unavailable - gesture unlock'
-            return
-        hello_status='Touch fingerprint sensor (or PIN)...'
-        hwnd=None
-        try:
-            import ctypes
-            hwnd=ctypes.windll.user32.FindWindowW(None,'Gesture Cursor - q quit') or None
-        except Exception:
-            hwnd=None
-        result=None
-        if hwnd:
-            try:
-                result=_hello_via_interop(hwnd,'Unlock GestureCursor')
-            except Exception as e:
-                print('Windows Hello interop failed, trying projection:',e)
-        if result is None:  # fallback: plain WinRT projection prompt
-            res=asyncio.run(UserConsentVerifier.request_verification_async('Unlock GestureCursor'))
-            result=int(getattr(res,'value',res))
-        print('Windows Hello result:', _HELLO_RESULT.get(result,result))
-        if result==0:
-            unlocked=True; hello_status='Windows Hello verified'
-            print('UNLOCKED - welcome boss (Windows Hello)')
-        else:
-            hello_status='Hello not verified - gesture unlock (f = retry)'
-    except Exception as e:
-        print('Windows Hello unavailable:',e)
-        hello_status='Windows Hello unavailable - gesture unlock'
-
-def start_hello_unlock():
-    """Start Hello prompt once (background thread). No-op off Windows,
-    when disabled, or if already running/done."""
-    global hello_started, hello_status
-    if hello_started or unlocked: return
-    if not HELLO_ENABLED:
-        hello_status='Windows Hello: off - gesture unlock'; return
-    if sys.platform!='win32':
-        hello_status='Windows Hello: Windows only - gesture unlock'; return
-    hello_started=True
-    threading.Thread(target=_hello_thread,daemon=True).start()
-
-
-# --------------------------------------------------------------------------
 # Systems grid (top-right): futuristic tiles, GREEN flash = active,
 # BLUE = resting. Replaces all status writing - labels inside tiles only.
 # --------------------------------------------------------------------------
 SYS_GREEN=(70,255,110); SYS_BLUE=(255,180,60)  # BGR
 def system_states(enabled, cursor_live, click_down, mic_active,
                   keyboard_open, scroll_enabled, scroll_active,
-                  unlocked, wheel_open, cursor_enabled=True, click_enabled=True):
+                  wheel_open, cursor_enabled=True, click_enabled=True):
     """Ordered [(label, active, sublabel)] for the systems grid.
     Pure logic (no drawing) so state mapping is mock-testable."""
     return [
@@ -592,7 +437,7 @@ def system_states(enabled, cursor_live, click_down, mic_active,
         ('KEYBOARD', bool(keyboard_open),          'OPEN' if keyboard_open else 'SHUT'),
         ('ON/OFF',   bool(enabled),                'ON' if enabled else 'OFF'),
         ('SCROLL',   bool(scroll_active),          'ON' if scroll_enabled else 'OFF'),
-        ('HELLO',    bool(unlocked),               'OPEN' if unlocked else 'LOCKED'),
+        ('SHOT',     False,                        'TAP'),
         ('WHEEL',    bool(wheel_open),             'OPEN' if wheel_open else 'SHUT'),
     ]
 
@@ -674,86 +519,6 @@ def draw_systems_grid(frame, states, now, hover_label=None, ox=0, oy=0):
                    border if active else NEON_SKY,2)
         ss=fit_scale(sub,tw-24,0.52,1)
         _neon_text(frame,sub,(tx+12,ty+int(th*0.86)),ss,border,1)
-
-def draw_fingerprint(frame, cx, cy, R, progress, now):
-    """Windows Hello / Lenovo-style fingerprint graphic: realistic ridge
-    whorl (offset nested ridges with breaks), sky-blue neon, sensor ring
-    with progress arc and a sweeping scan line. Visual only - Windows
-    never gives the app your actual fingerprint image or data; the real
-    verification is the OS Hello prompt on the laptop's sensor."""
-    # soft halo
-    for i in range(4,0,-1):
-        cv2.circle(frame,(cx,cy),R+i*10,tuple(int(c*0.10*i) for c in NEON_SKY),3,cv2.LINE_AA)
-    # ridges: nested ellipses whose centre drifts up-left toward the core,
-    # each with a rotating break so it reads as a print, not target rings
-    core_x,core_y=cx-int(R*0.10),cy-int(R*0.16)
-    ridges=13
-    for i in range(ridges):
-        t=i/(ridges-1)
-        r=int(R*(0.14+0.80*t))
-        ex=int(cx+(core_x-cx)*(1-t)); ey=int(cy+(core_y-cy)*(1-t))
-        gap_start=(i*47+int(now*14))%360
-        bright=0.45+0.55*t
-        color=tuple(int(c*bright) for c in NEON_SKY)
-        cv2.ellipse(frame,(ex,ey),(r,int(r*1.22)),-12,gap_start,gap_start+300,color,3,cv2.LINE_AA)
-        cv2.ellipse(frame,(ex,ey),(r,int(r*1.22)),-12,gap_start,gap_start+300,NEON_CORE,1,cv2.LINE_AA)
-    # core whorl
-    for i in range(3):
-        r=int(R*(0.05+0.045*i))
-        cv2.ellipse(frame,(core_x,core_y),(r,int(r*1.3)),-20,40+i*30,330+i*30,NEON_CORE,2,cv2.LINE_AA)
-    # scan sweep
-    sweep_y=int(cy-R+((now*0.55)%1.0)*2*R)
-    half=int(math.sqrt(max(0,R*R-(sweep_y-cy)**2))*0.92)
-    cv2.line(frame,(cx-half,sweep_y),(cx+half,sweep_y),(120,255,170),2,cv2.LINE_AA)
-    # sensor ring + unlock progress
-    _neon_rect(frame,cx-R-26,cy-R-34,cx+R+26,cy+R+34,NEON_SKY,2,glow=2)
-    cv2.circle(frame,(cx,cy),R+16,NEON_SKY_DIM,2,cv2.LINE_AA)
-    cv2.ellipse(frame,(cx,cy),(R+16,R+16),0,-90,-90+int(360*progress),(90,255,140),6,cv2.LINE_AA)
-
-def draw_boot(frame, progress):
-    h,w=frame.shape[:2]; now=time.time()
-    overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(12,6,2),-1)
-    cv2.addWeighted(overlay,0.84,frame,0.16,0,frame)
-    cx,cy=w//2,int(h*0.54); R=max(90,min(190,int(min(w,h)*0.19)))
-    draw_fingerprint(frame,cx,cy,R,progress,now)
-    def centred(text,y,scale,color,thick=2,neon=True):
-        scale=fit_scale(text,int(w*0.86),scale,thick)
-        (tw,_),_=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,thick)
-        fn=_neon_text if neon else _hud_text
-        fn(frame,text,(cx-tw//2,y),scale,color,thick)
-    centred('WELCOME BOSS',int(h*0.11),1.5,HUD_GOLD,3)
-    centred('Touch fingerprint sensor',int(h*0.175),1.0,NEON_SKY,2)
-    # status line must not repeat the heading (that was the double text)
-    status=hello_status
-    if status.lower().startswith('touch fingerprint'):
-        status='Waiting for Windows Hello...'
-    centred(status,int(h*0.845),0.7,HUD_GOLD,2)
-    centred('or hold index fingertip on print 1.5s  (u = skip, f = retry Hello)',
-            int(h*0.895),0.62,NEON_SKY,1)
-    centred('Windows Hello verifies on your laptop sensor - app never sees your fingerprint',
-            int(h*0.94),0.52,(190,190,190),1,neon=False)
-    for x,y,dx,dy in [(30,30,1,1),(w-30,30,-1,1),(30,h-30,1,-1),(w-30,h-30,-1,-1)]:
-        cv2.line(frame,(x,y),(x+dx*64,y),NEON_SKY,3,cv2.LINE_AA)
-        cv2.line(frame,(x,y),(x,y+dy*64),NEON_SKY,3,cv2.LINE_AA)
-
-def draw_calibration(frame, remaining, hand_seen):
-    """3-second hand/body calibration after unlock; camera hides after."""
-    h,w=frame.shape[:2]
-    overlay=frame.copy(); cv2.rectangle(overlay,(0,0),(w,h),(12,6,2),-1)
-    cv2.addWeighted(overlay,0.72,frame,0.28,0,frame)
-    cx,cy=w//2,h//2
-    frac=max(0.0,min(1.0,1.0-remaining/3.0))
-    cv2.circle(frame,(cx,cy),110,NEON_SKY_DIM,3,cv2.LINE_AA)
-    cv2.ellipse(frame,(cx,cy),(110,110),0,-90,-90+int(360*frac),(90,255,140),8,cv2.LINE_AA)
-    def centred(text,y,scale,color,thick=2):
-        scale=fit_scale(text,int(w*0.86),scale,thick)
-        (tw,_),_=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,thick)
-        _neon_text(frame,text,(cx-tw//2,y),scale,color,thick)
-    centred('CALIBRATING',cy-170,1.2,HUD_GOLD,3)
-    centred(str(max(1,math.ceil(remaining))),cy+28,1.6,NEON_SKY,3)
-    centred('Hold your hand up where you will use it' if hand_seen
-            else 'Show your hand to the camera',cy+190,0.8,NEON_SKY,2)
-    centred('Camera hides when this finishes',cy+235,0.7,NEON_SKY,1)
 
 # --------------------------------------------------------------------------
 # Voice commands: search / websites / apps / typing / keys / system
@@ -1110,30 +875,6 @@ def end_voice():
 WIN = 'Gesture Cursor - q quit'
 W, H = pyautogui.size()
 
-def fill_crop_box(w, h, target_w, target_h):
-    """Centre-crop box (x1,y1,x2,y2) so a w x h frame fills the target
-    aspect with no distortion (fullscreen fill). Pure geometry."""
-    scale=max(target_w/w, target_h/h)
-    cw,ch=int(target_w/scale),int(target_h/scale)
-    x1,y1=(w-cw)//2,(h-ch)//2
-    return x1,y1,x1+cw,y1+ch
-
-def fit_fill(frame, target_w, target_h):
-    h,w=frame.shape[:2]
-    x1,y1,x2,y2=fill_crop_box(w,h,target_w,target_h)
-    return cv2.resize(frame[y1:y2,x1:x2],(target_w,target_h),
-                      interpolation=cv2.INTER_LINEAR)
-
-def set_fullscreen(on):
-    global fullscreen
-    fullscreen=bool(on)
-    cv2.setWindowProperty(WIN,cv2.WND_PROP_FULLSCREEN,
-                          cv2.WINDOW_FULLSCREEN if on else cv2.WINDOW_NORMAL)
-    if not on:
-        cv2.resizeWindow(WIN,1280,720)
-    print('fullscreen' if on else 'windowed (F11 = fullscreen)')
-
-
 # --- always-on-top / minimize (Windows; no-op elsewhere) -----------------
 def _win32_hwnd(title):
     if sys.platform != 'win32':
@@ -1165,10 +906,9 @@ def set_window_minimized(title, minimized):
             pass
 
 def enter_panel_mode():
-    """After calibration: camera hidden, main window becomes the small
-    top-right always-on-top panel so the laptop is usable."""
-    global fullscreen, panel_minimized
-    fullscreen = False
+    """Camera never shown: main window is the small top-right
+    always-on-top panel so the laptop is usable from launch."""
+    global panel_minimized
     panel_minimized = False
     pw, ph, px, py, _ = panel_geometry(W)
     if panel_collapsed:
@@ -1178,12 +918,6 @@ def enter_panel_mode():
     cv2.moveWindow(WIN, px, py)
     make_topmost(WIN)
     print('Panel mode: camera hidden, panel top-right (m=minimize, c=collapse)')
-
-def enter_boot_mode():
-    global fullscreen, calibration_done
-    calibration_done = False
-    cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-    fullscreen = True
 
 def draw_panel(states, now, hover_label=None):
     """Render ONLY the panel (no camera): header with collapse/minimize
@@ -1490,8 +1224,7 @@ class HolographicOverlay:
     def update(self, hover_sector, hover_key):
         """Show/redraw only on state change; click-through follows cursor."""
         if not (wheel_open or keyboard_open):
-            self.hide()
-            self.root.update()
+            self.hide()   # hidden: no Tk pump needed, saves CPU per frame
             return
         signature = (wheel_open, keyboard_open, hover_sector, hover_key,
                      enabled, scroll_enabled, kb_shift, kb_caps,
@@ -1540,8 +1273,7 @@ def _on_mouse(event, x, y, flags, param):
 def handle_tile_click(label):
     """Direct on/off from clicking a systems-grid tile."""
     global enabled, keyboard_open, scroll_enabled, wheel_open
-    global cursor_enabled, click_enabled, unlocked, hello_started
-    global calibrating_until, calibration_done, panel_collapsed, panel_minimized
+    global cursor_enabled, click_enabled, panel_collapsed, panel_minimized
     if label=='CURSOR':
         cursor_enabled=not cursor_enabled
     elif label=='CLICK':
@@ -1560,13 +1292,8 @@ def handle_tile_click(label):
             mic_ctrl.cancel(); end_voice()
     elif label=='SCROLL':
         scroll_enabled=not scroll_enabled
-    elif label=='HELLO':
-        if unlocked:
-            unlocked=False; hello_started=False  # lock again
-            keyboard_open=False; wheel_open=False
-            calibrating_until=0.0; enter_boot_mode()
-        elif '...' not in hello_status:
-            hello_started=False; start_hello_unlock()
+    elif label=='SHOT':
+        activate_wheel_sector('SHOT')
     elif label=='WHEEL':
         wheel_open=not wheel_open
         if wheel_open: keyboard_open=False
@@ -1577,7 +1304,7 @@ def process_tile_clicks(fw, fh, labels):
     global panel_collapsed, panel_minimized
     while pending_tile_clicks:
         x,y=pending_tile_clicks.pop(0)
-        if calibration_done:  # panel mode: header buttons + panel grid
+        if True:  # panel mode: header buttons + panel grid
             btn=panel_button_at(x,y)
             if btn=='collapse':
                 panel_collapsed=not panel_collapsed
@@ -1592,18 +1319,14 @@ def process_tile_clicks(fw, fh, labels):
                 continue
             pw,ph,px,py,header=panel_geometry(W)
             label=grid_tile_at(x,y,pw,ph,labels,ox=8,oy=header)
-        else:
-            label=grid_tile_at(x,y,fw,fh,labels)
         if label:
             handle_tile_click(label)
 
 def hover_tile(fw, fh, labels):
-    if calibration_done and not panel_collapsed:
-        pw,ph,px,py,header=panel_geometry(W)
-        return grid_tile_at(mouse_pos[0],mouse_pos[1],pw,ph,labels,ox=8,oy=header)
-    if calibration_done:
+    if panel_collapsed:
         return None
-    return grid_tile_at(mouse_pos[0],mouse_pos[1],fw,fh,labels)
+    pw,ph,px,py,header=panel_geometry(W)
+    return grid_tile_at(mouse_pos[0],mouse_pos[1],pw,ph,labels,ox=8,oy=header)
 
 def read_key():
     """(key&255, is_f11). waitKeyEx for F11 (Linux 65480 / Windows
@@ -1621,10 +1344,47 @@ hands = mp.solutions.hands.Hands(max_num_hands=2, model_complexity=0,
 cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)   # DirectShow = lower latency on Windows
 if not cap.isOpened():
     cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+# v14.3 anti-lag: MJPG + 960x540. 1280x720 uncompressed saturates USB and
+# many webcams drop to 30fps there; MJPG 540p usually holds 60fps and hand
+# tracking runs on a 640px-wide copy anyway, so nothing is lost.
+cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
 cap.set(cv2.CAP_PROP_FPS, 60)
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)        # always the newest frame, no lag queue
+
+class LatestFrame:
+    """Capture thread: keeps ONLY the newest frame. The main loop never
+    blocks on cap.read() and never processes a stale queued frame -
+    both were adding a frame or more of cursor lag."""
+    def __init__(self, cap):
+        self.cap=cap; self.frame=None; self.seq=0; self.ok=True
+        self.lock=threading.Lock(); self.stop=False
+        threading.Thread(target=self._run, daemon=True).start()
+    def _run(self):
+        while not self.stop:
+            ok, frame = self.cap.read()
+            if not ok:
+                self.ok=False; return
+            with self.lock:
+                self.frame=frame; self.seq+=1
+    def get(self, last_seq):
+        """(frame, seq) if newer than last_seq, else (None, last_seq)."""
+        with self.lock:
+            if self.seq==last_seq:
+                return None, last_seq
+            return self.frame, self.seq
+
+def move_cursor(x, y):
+    """Direct SetCursorPos on Windows (pyautogui.moveTo has Python-side
+    overhead per call); pyautogui elsewhere."""
+    if sys.platform=='win32':
+        try:
+            import ctypes
+            ctypes.windll.user32.SetCursorPos(int(x), int(y)); return
+        except Exception:
+            pass
+    pyautogui.moveTo(x, y, duration=0)
 click = ClickController()
 click_hand_fist = False   # hysteresis state for the click hand
 click_hand_seen_at = 0.0
@@ -1637,7 +1397,6 @@ fists_apart_since = None     # when they first separated (release grace)
 mic_gesture_active = False   # True while fists-together is holding mic open
 mic_ctrl = MicGestureController()  # call-me sign hold = mic on, fist = off
 suppress_until = 0.0
-unlock_tracker = UnlockTracker(); unlock_progress = 0.0
 scroll_acc = ScrollAccumulator(); pinch_active = False; pinch_tap_edge = False
 peace_since = None; peace_armed = True  # must release peace before it can re-toggle
 prev_click_fist = False
@@ -1662,17 +1421,25 @@ def fingertip_norm(lm):
 
 cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
 cv2.setMouseCallback(WIN, _on_mouse)
-cv2.moveWindow(WIN, 0, 0)
-set_fullscreen(True)   # fully fullscreen; F11 toggles windowed
 overlay = HolographicOverlay(W, H)  # transparent HUD/keyboard layer
+enter_panel_mode()     # straight to panel: no HELLO, no calibration
+latest = LatestFrame(cap); frame_seq = 0
+last_panel_draw = 0.0; panel_signature = None
 
 while True:
-    ok, frame = cap.read()
-    if not ok:
-        break
-    frame = cv2.flip(frame, 1)
+    frame, frame_seq = latest.get(frame_seq)
+    if frame is None:
+        if not latest.ok:
+            break
+        time.sleep(0.001)   # no new frame yet; don't spin a core
+        continue
     now = time.time()
-    res = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    # Track on a 640px-wide mirrored copy: MediaPipe cost scales with
+    # pixels, landmarks are normalized so accuracy is unchanged.
+    small = cv2.flip(cv2.resize(frame, (640, 360),
+                                interpolation=cv2.INTER_LINEAR), 1)
+    small.flags.writeable = False
+    res = hands.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
     landmarks = res.multi_hand_landmarks or []
     handedness = res.multi_handedness or []
 
@@ -1695,72 +1462,11 @@ while True:
         pinch_active = new_pinch
     else:
         pinch_active = False; scroll_acc.reset()
-    frame = fit_fill(frame, W, H)  # camera fills the whole screen
-    fh, fw = frame.shape[:2]
+    fh, fw = H, W   # screen geometry (camera image is never displayed)
     tile_labels = [t[0] for t in system_states(
         enabled, False, False, False, keyboard_open, scroll_enabled,
-        False, unlocked, wheel_open, cursor_enabled, click_enabled)]
+        False, wheel_open, cursor_enabled, click_enabled)]
     process_tile_clicks(fw, fh, tile_labels)
-
-    # --- boot: fingerprint unlock, then 3s calibration, camera hides ---
-    if not unlocked or not calibration_done:
-        # v14.2.1: overlay must pop up whenever KEYBOARD/WHEEL is clicked,
-        # including on the boot screen - hiding it here flipped the tile
-        # to OPEN with nothing on screen until after unlock+calibration.
-        overlay.update(None, None)
-        if unlocked and calibrating_until == 0.0:
-            calibrating_until = now + 3.0
-            print('Unlocked - 3s hand calibration, then camera hides')
-        if unlocked:
-            remaining = calibrating_until - now
-            if remaining <= 0:
-                calibration_done = True
-                enter_panel_mode()
-            else:
-                draw_calibration(frame, remaining, cursor_lm is not None or click_lm is not None)
-                cv2.imshow(WIN, frame)
-                key, f11 = read_key()
-                if key == ord('q'): break
-                if key == 27:
-                    wheel_open = False; keyboard_open = False
-                if key == ord('h'):
-                    wheel_open = not wheel_open
-                    if wheel_open: keyboard_open = False
-                if key == ord('k'):
-                    keyboard_open = not keyboard_open
-                    if keyboard_open: wheel_open = False
-                continue
-        else:
-            inside = False
-            if cursor_lm is not None:
-                inside = math.hypot(cursor_lm[8].x-0.5, cursor_lm[8].y-0.55) < 0.18
-            unlock_progress, done = unlock_tracker.update(inside, now)
-            draw_boot(frame, unlock_progress)
-            draw_systems_grid(frame, system_states(
-                enabled, cursor_lm is not None, False, False, keyboard_open,
-                scroll_enabled, False, unlocked, wheel_open,
-                cursor_enabled, click_enabled), now,
-                hover_label=hover_tile(fw, fh, tile_labels))
-            if done:
-                unlocked = True; print('UNLOCKED - welcome boss')
-            cv2.imshow(WIN, frame)
-            start_hello_unlock()  # after window exists, so prompt can attach
-            key, f11 = read_key()
-            if f11: set_fullscreen(not fullscreen)
-            if key == ord('q'): break
-            if key == ord('u'): unlocked = True
-            if key == ord('f') and '...' not in hello_status:
-                hello_started = False; start_hello_unlock()
-            if key == 27:
-                wheel_open = False; keyboard_open = False
-            if key == ord('h'):
-                wheel_open = not wheel_open
-                if wheel_open: keyboard_open = False
-            if key == ord('k'):
-                keyboard_open = not keyboard_open
-                if keyboard_open: wheel_open = False
-            continue
-
 
     # --- HUD wheel: peace sign opens it and it STAYS OPEN ----------------
     # No timeout, no close on gesture release. It closes only when you
@@ -1866,7 +1572,7 @@ while True:
         px_i, py_i = int(round(sx)), int(round(sy))
         if last_cursor_px is None or (abs(px_i-last_cursor_px[0]) >= 1
                                       or abs(py_i-last_cursor_px[1]) >= 1):
-            pyautogui.moveTo(px_i, py_i, duration=0)
+            move_cursor(px_i, py_i)
             last_cursor_px = (px_i, py_i)
     if not click_hand_visible and now - click_hand_seen_at > CLICK_HAND_LOST_GRACE:
         click_allowed = False          # hand gone: release, never stick down
@@ -1886,8 +1592,14 @@ while True:
         keyboard_open, scroll_enabled,
         scroll_enabled and pinch_active and enabled
         and not wheel_open and not keyboard_open,
-        unlocked, wheel_open, cursor_enabled, click_enabled)
-    cv2.imshow(WIN, draw_panel(states, now, hover_label=hover_tile(fw, fh, tile_labels)))
+        wheel_open, cursor_enabled, click_enabled)
+    # Panel redraw throttled: it was repainting at camera rate and
+    # stealing CPU from tracking. ~12fps pulse, instant on state change.
+    hover = hover_tile(fw, fh, tile_labels)
+    sig = (tuple(states), hover, panel_collapsed)
+    if sig != panel_signature or now - last_panel_draw > 0.08:
+        panel_signature = sig; last_panel_draw = now
+        cv2.imshow(WIN, draw_panel(states, now, hover_label=hover))
     # HUD/keyboard: transparent holographic overlay on the screen itself,
     # not separate windows; click-through except keys/HUD sectors.
     overlay.update(hover_sector, hover_key)
@@ -1917,6 +1629,7 @@ while True:
 if click.down:
     pyautogui.mouseUp()
 end_voice()
+latest.stop = True
 cap.release()
 overlay.destroy()
 cv2.destroyAllWindows()

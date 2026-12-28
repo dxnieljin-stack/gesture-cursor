@@ -1,8 +1,7 @@
 # GestureCursor Desktop v14.0.0 — Windows app with auto-update
 
 Left index cursor, right fist click/hold, two fists together = mic on /
-separate = off + execute, pinch scroll, air keyboard, WELCOME BOSS
-Windows Hello fingerprint unlock (+ gesture fallback), HUD command wheel (ON/OFF inside) as a transparent centre-screen
+separate = off + execute, pinch scroll, air keyboard, HUD command wheel (ON/OFF inside) as a transparent centre-screen
   holographic overlay (not a window).
 
 **Honest status:** packaged on Linux. The Windows exe is built by GitHub
@@ -73,7 +72,9 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
 - Mic (easy gesture): "call me" phone sign (thumb + pinky out, middle
   fingers curled) hold 0.5s = mic ON, speak, close that hand into a
   fist = mic OFF + execute. Two fists together / separate also works.
-- Pinch left thumb+index + move up/down: scroll.
+- Pinch left thumb+index together, then move hand up/down: scrolls the
+  page under the cursor (like a mouse wheel). SCROLL tile/HUD sector
+  turns pinch-scroll on/off. While pinching, cursor movement pauses.
 - Peace sign (right hand) hold ~0.5s or `h`: HUD wheel opens and STAYS
   open — ON/OFF, KEYBOARD, SCROLL, MIC, SHOT, VOLUME, CLOSE. Point at a
   sector + right fist tap (or left pinch tap) to select (closes wheel);
@@ -81,23 +82,16 @@ Exe lands in `dist\GestureCursor\GestureCursor.exe`; copy
 - Holographic keyboard: HUD wheel or `k`. Full neon-blue keyboard
   layered on the bottom of the screen (not a window), click-through
   except keys. Hover key, tap (or mouse-click) to type; Esc/x closes.
-- Startup: Windows Hello prompt (real fingerprint scanner / face / PIN
-  as enrolled in Windows) unlocks; or hold left index on the on-screen
-  print ~1.5s. `f` retries Hello, `u` skips. Windows never gives the app
-  raw fingerprint data - it only reports Verified / not. If Hello is
-  unavailable/not enrolled/declined, gesture unlock still works.
-  Disable Hello: env `GESTURECURSOR_NO_HELLO=1` or `--no-hello`.
+- Startup: straight to the top-right panel. No fingerprint/HELLO, no
+  calibration (removed v14.3).
 - Systems grid (top-right, sky-blue neon): tiles CURSOR / CLICK / MIC /
-  KEYBOARD / ON/OFF / SCROLL / HELLO / WHEEL flash green when active,
+  KEYBOARD / ON/OFF / SCROLL / SHOT / WHEEL flash green when active,
   blue when resting. Tiles are clickable buttons (real mouse, hover
   glow): CURSOR/CLICK on/off, MIC start/stop, KEYBOARD, ON/OFF, SCROLL,
-  HELLO retry/lock, WHEEL.
-- App opens fully fullscreen (camera fills screen); `F11` toggles
-  windowed. Boot screen is a Windows Hello-style fingerprint graphic
-  ("Touch fingerprint sensor") - visual only, real verification is the
-  OS Hello prompt; Windows never shares your fingerprint with the app.
-- Keys: `F11` fullscreen, `h` wheel, `Esc` close wheel/keyboard,
-  `k` keyboard, `o` ON/OFF, `f` retry Hello, `u` skip unlock, `q` quit.
+  SHOT screenshot, WHEEL.
+- Camera is never shown; panel stuck top-right, collapsible/minimizable.
+- Keys: `h` wheel, `Esc` close wheel/keyboard, `k` keyboard, `o` ON/OFF,
+  `c` collapse panel, `m` minimize panel, `q` quit.
 - Full voice command list: see gesture_cursor.py / v14 README notes in code.
 
 ## Files
